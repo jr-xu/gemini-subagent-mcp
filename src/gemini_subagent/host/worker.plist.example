@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.local.gemini-subagent.worker</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__WORKER_BIN__</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__PROJECT_DIR__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>AGY_BUS_DIR</key>
+        <string>__BUS_DIR__</string>
+        <key>AGY_POLL_INTERVAL</key>
+        <string>0.5</string>
+        <key>AGY_MAX_WORKERS</key>
+        <string>4</string>
+        <key>AGY_TASK_TIMEOUT</key>
+        <string>120</string>
+        <key>AGY_QUEUE_TTL</key>
+        <string>300</string>
+        <key>AGY_NOTIFY</key>
+        <string>1</string>
+        <key>AGY_NOTIFY_MIN_SECONDS</key>
+        <string>25</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ExitTimeOut</key>
+    <integer>150</integer>
+
+    <key>Umask</key>
+    <integer>63</integer>
+
+    <key>StandardOutPath</key>
+    <string>__BUS_DIR__/logs/worker.launchd.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__BUS_DIR__/logs/worker.launchd.stderr.log</string>
+</dict>
+</plist>

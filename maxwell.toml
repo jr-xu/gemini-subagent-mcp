@@ -1,0 +1,168 @@
+[docs]
+mode = "strict"
+allowed_md = [
+    "AGENTS.md",
+    "README.md",
+    "CONTRACTS.md",
+    "SECURITY.md",
+    "skills/gemini-subagent/SKILL.md",
+]
+check_links = true
+check_local_paths = true
+ignore_gitignored = true
+path_scan_extra = [
+    "pyproject.toml",
+    "maxwell.toml",
+    "install.sh",
+    "uninstall.sh",
+    "scripts/check.sh",
+    "scripts/common.sh",
+    "src/gemini_subagent/subagent/daemon.plist.example",
+    "src/gemini_subagent/host/worker.plist.example",
+]
+
+[docs.line_limits]
+"AGENTS.md" = 55
+"README.md" = 220
+"CONTRACTS.md" = 140
+"SECURITY.md" = 110
+"skills/gemini-subagent/SKILL.md" = 40
+
+[code]
+mode = "strict"
+source_roots = ["src"]
+extra_reference_roots = ["tests"]
+max_cc = 35
+max_func_lines = 120
+max_file_lines = 0
+
+[code.dag]
+"gemini_subagent" = []
+"gemini_subagent.mcp_common" = []
+"gemini_subagent.host" = []
+"gemini_subagent.host.env" = ["gemini_subagent.mcp_common"]
+"gemini_subagent.host.db" = ["gemini_subagent.host.env", "gemini_subagent.mcp_common"]
+"gemini_subagent.host.output" = ["gemini_subagent.host.db", "gemini_subagent.mcp_common"]
+"gemini_subagent.host.worker" = [
+    "gemini_subagent.host",
+    "gemini_subagent.host.db",
+    "gemini_subagent.host.env",
+    "gemini_subagent.host.output",
+    "gemini_subagent.mcp_common",
+]
+"gemini_subagent.host.mcp_server" = [
+    "gemini_subagent.host",
+    "gemini_subagent.host.db",
+    "gemini_subagent.host.env",
+    "gemini_subagent.host.output",
+    "gemini_subagent.mcp_common",
+]
+"gemini_subagent.subagent" = []
+"gemini_subagent.subagent.policy" = ["gemini_subagent.mcp_common"]
+"gemini_subagent.subagent.ax_client" = ["gemini_subagent.mcp_common"]
+"gemini_subagent.subagent.db" = [
+    "gemini_subagent.host.db",
+    "gemini_subagent.mcp_common",
+    "gemini_subagent.subagent.policy",
+]
+"gemini_subagent.subagent.driver" = [
+    "gemini_subagent.mcp_common",
+    "gemini_subagent.subagent.db",
+]
+"gemini_subagent.vm_bridge" = [
+    "gemini_subagent.mcp_common",
+    "gemini_subagent.subagent.db",
+    "gemini_subagent.subagent.policy",
+]
+"gemini_subagent.subagent.daemon" = [
+    "gemini_subagent",
+    "gemini_subagent.host.db",
+    "gemini_subagent.host.env",
+    "gemini_subagent.mcp_common",
+    "gemini_subagent.subagent.ax_client",
+    "gemini_subagent.subagent.db",
+    "gemini_subagent.subagent.driver",
+    "gemini_subagent.subagent.policy",
+]
+"gemini_subagent.subagent.mcp_server" = [
+    "gemini_subagent",
+    "gemini_subagent.host.db",
+    "gemini_subagent.mcp_common",
+    "gemini_subagent.subagent.ax_client",
+    "gemini_subagent.subagent.db",
+    "gemini_subagent.subagent.policy",
+    "gemini_subagent.vm_bridge",
+]
+"gemini_subagent.cli" = [
+    "gemini_subagent",
+    "gemini_subagent.host",
+    "gemini_subagent.host.db",
+    "gemini_subagent.host.env",
+    "gemini_subagent.host.mcp_server",
+    "gemini_subagent.host.output",
+    "gemini_subagent.mcp_common",
+    "gemini_subagent.subagent.ax_client",
+    "gemini_subagent.subagent.db",
+    "gemini_subagent.subagent.mcp_server",
+    "gemini_subagent.subagent.policy",
+    "gemini_subagent.vm_bridge",
+]
+
+[disk]
+mode = "strict"
+build_dir = ".build"
+allowed_build_entries = ["pytest-cache", "pytest-temp", "ruff-cache"]
+build_limit_mb = 512.0
+pycache_roots = ["src", "tests"]
+ephemeral_root_dirs = [".pytest_cache", ".ruff_cache", ".tmp"]
+check_git_garbage = true
+max_tracked_file_kb = 1024.0
+
+[baseline]
+file = ".maxwell_baseline.json"
+
+[[custom_checks]]
+name = "ruff"
+command = ["uv", "run", "--frozen", "--offline", "--group", "lint", "ruff", "check", "src", "tests"]
+timeout_sec = 60.0
+
+[[custom_checks]]
+name = "shell-syntax"
+command = ["/bin/bash", "-n", "install.sh", "uninstall.sh", "scripts/common.sh", "scripts/check.sh"]
+timeout_sec = 15.0
+
+[main_gate]
+enabled = true
+branches = ["main"]
+protected_files = [
+    "AGENTS.md",
+    "CONTRACTS.md",
+    "SECURITY.md",
+    "pyproject.toml",
+    "maxwell.toml",
+    ".maxwell_baseline.json",
+    "scripts/check.sh",
+]
+require_checklist = true
+allow_agent_ack = true
+protected_files_require_tty = false
+ack_env_var = "MAIN_CHECKLIST_ACK"
+checklist = """
+========================================
+   合入受保护分支前代码原则检查清单
+========================================
+1. 目标与边界先行
+  [ ] 已明确验收标准（预期行为与边界条件）
+  [ ] 所有 Diff 均直接服务于当前目标，无顺手重构或夹带变更
+  [ ] 改动范围已收敛至最小，未波及无关模块或接口
+
+2. 克制抽象，拒绝冗余
+  [ ] 未为假设的未来需求提前预留配置、钩子或扩展接口
+  [ ] 未引入非必要的类、中间层、设计模式或外部依赖
+  [ ] 无死代码、未使用变量及无语义价值的单次包装函数
+
+3. 根因修复，拒绝特判补丁
+  [ ] 修复针对底层逻辑或业务规则的根因，而非表层绕过
+  [ ] 无针对特定测试输入、特定 ID 或单个用例的硬编码特判
+  [ ] 测试用例覆盖了“这一类问题”的边界条件
+========================================"""

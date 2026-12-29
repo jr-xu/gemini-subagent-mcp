@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.build/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+.DS_Store
+*.bak
+src/gemini_subagent/subagent/native/gemini-ax-helper
+src/gemini_subagent/subagent/native/gemini-ax-helper.sha256
+src/gemini_subagent/subagent/native/.gemini-ax-helper.build.lock
+.gemini-task/
+*.tmp

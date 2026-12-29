@@ -1,0 +1,57 @@
+[project]
+name = "gemini-subagent-mcp"
+version = "0.1.0"
+description = "Delegate tasks to fresh Gemini.app conversations in a Tart macOS VM with separate MCP servers for dispatch and shell commands."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+keywords = ["mcp", "gemini", "macos", "subagent", "host-command", "sqlite", "fastmcp"]
+dependencies = [
+    "mcp>=1.30.0,<2.0.0",
+    "pydantic>=2.11.0,<3.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+lint = [
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+gemini-subagent = "gemini_subagent.cli:main"
+gemini-subagent-mcp = "gemini_subagent.subagent.mcp_server:main"
+gemini-subagent-host-mcp = "gemini_subagent.host.mcp_server:main"
+gemini-subagent-worker = "gemini_subagent.host.worker:main"
+gemini-subagent-daemon = "gemini_subagent.subagent.daemon:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gemini_subagent"]
+artifacts = [
+    "src/gemini_subagent/subagent/native/ax_helper.swift",
+    "src/gemini_subagent/subagent/native/launcher.c",
+    "src/gemini_subagent/subagent/daemon.plist.example",
+    "src/gemini_subagent/host/worker.plist.example",
+]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills/gemini-subagent/SKILL.md" = "gemini_subagent/skills/gemini-subagent/SKILL.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+cache_dir = ".build/pytest-cache"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+cache-dir = ".build/ruff-cache"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501"]

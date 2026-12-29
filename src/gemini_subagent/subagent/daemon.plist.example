@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.local.gemini-subagent.daemon</string>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>com.local.gemini-subagent.daemon</string>
+    </array>
+
+    <!-- Keep the launcher path and binary stable across daemon upgrades. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>__LAUNCHER_BIN__</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>SUBAGENT_STATE_DIR</key>
+        <string>__STATE_DIR__</string>
+        <key>AGY_BUS_DIR</key>
+        <string>__BUS_DIR__</string>
+        <key>GEMINI_SUBAGENT_INSTALL_DIR</key>
+        <string>__INSTALL_DIR__</string>
+        <key>GEMINI_SUBAGENT_HELPER_BIN</key>
+        <string>__HELPER_BIN__</string>
+        <key>SUBAGENT_MAX_CONCURRENT_TASKS</key>
+        <string>8</string>
+        <key>SUBAGENT_TOOL_APPROVAL_POLICY</key>
+        <string>deny</string>
+        <key>SUBAGENT_ALLOW_DISPATCH</key>
+        <string>1</string>
+    </dict>
+
+    <key>KeepAlive</key>
+    <true/>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ExitTimeOut</key>
+    <integer>170</integer>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardOutPath</key>
+    <string>__STATE_DIR__/logs/daemon.launchd.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>__STATE_DIR__/logs/daemon.launchd.stderr.log</string>
+</dict>
+</plist>

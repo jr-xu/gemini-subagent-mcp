@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "counts": {
+    "code|complexity|src/gemini_subagent/host/mcp_server.py|_get_host_info_sync": 1,
+    "code|complexity|src/gemini_subagent/vm_bridge.py|run_vm_mcp_proxy": 1,
+    "code|complexity|src/gemini_subagent/vm_bridge.py|vm_doctor": 1,
+    "code|func_lines|src/gemini_subagent/vm_bridge.py|run_vm_mcp_proxy": 1
+  }
+}
