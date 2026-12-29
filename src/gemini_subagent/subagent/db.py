@@ -226,8 +226,17 @@ def safe_read_task_result(project_dir: Path, task_id: str, *, max_bytes: int = M
     return safe_read_regular_file(path, max_bytes=max_bytes)
 
 
-def stat_task_result(project_dir: Path, task_id: str, *, max_bytes: int = MAX_RESULT_BYTES) -> tuple[int, bool]:
-    """O(1) safe fstat on result.md using pinned directory fds and O_NOFOLLOW."""
+def inspect_task_result(
+    project_dir: Path,
+    task_id: str,
+    *,
+    check_done: bool = False,
+    max_bytes: int = MAX_RESULT_BYTES,
+) -> tuple[int, bool, bool | None]:
+    """O(1) safe fstat (and optional 4 KiB tail DONE check) on result.md.
+
+    Returns (size_bytes, capped, has_done_or_none).
+    """
     if not isinstance(task_id, str) or not SUBAGENT_TASK_ID_RE.fullmatch(task_id):
         raise ValueError("Invalid subagent task_id")
     project = Path(project_dir)
@@ -237,9 +246,27 @@ def stat_task_result(project_dir: Path, task_id: str, *, max_bytes: int = MAX_RE
         try:
             info = os.fstat(fd)
             _check_regular(info, project / task_rel / "result.md")
-            return info.st_size, info.st_size > max_bytes
+            capped = info.st_size > max_bytes
+            if not check_done:
+                return info.st_size, capped, None
+            if capped:
+                return info.st_size, True, False
+            start = max(0, info.st_size - 4096)
+            os.lseek(fd, start, os.SEEK_SET)
+            data = os.read(fd, info.st_size - start)
+            if len(data) != info.st_size - start:
+                return info.st_size, False, False
         finally:
             os.close(fd)
+    marker = _done_start(data.decode("utf-8-sig" if start == 0 else "utf-8", errors="replace"))
+    has_done = marker is not None and not (start and not marker)
+    return info.st_size, False, has_done
+
+
+def stat_task_result(project_dir: Path, task_id: str, *, max_bytes: int = MAX_RESULT_BYTES) -> tuple[int, bool]:
+    """O(1) safe fstat on result.md using pinned directory fds and O_NOFOLLOW."""
+    size, capped, _ = inspect_task_result(project_dir, task_id, check_done=False, max_bytes=max_bytes)
+    return size, capped
 
 
 def _done_start(text: str) -> int | None:
@@ -277,7 +304,7 @@ def check_result_done(project_dir: Path, task_id: str, *, previous: ResultCheck 
         return False, "result.md not found", None
     except (OSError, ValueError) as exc:
         return False, f"Cannot read result.md: {exc}", None
-    marker = _done_start(data.decode("utf-8", errors="replace"))
+    marker = _done_start(data.decode("utf-8-sig" if start == 0 else "utf-8", errors="replace"))
     # A truncated first line might only end in DONE. Require a visible line boundary.
     if marker is None or (start and not marker):
         return False, "result.md is incomplete", signature

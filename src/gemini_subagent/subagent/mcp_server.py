@@ -466,7 +466,7 @@ def _status(task: dict, *, reconciled: bool = False) -> dict:
     except (OSError, ValueError):
         pass
     else:
-        text = data.decode("utf-8", errors="replace")
+        text = data.decode("utf-8-sig", errors="replace")
         result.update(result_lines=len(text.splitlines()), result_bytes=len(data))
         if capped:
             result["file_truncated"] = True

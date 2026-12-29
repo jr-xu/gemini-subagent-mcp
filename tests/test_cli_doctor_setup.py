@@ -2534,8 +2534,9 @@ def test_cli_status_and_wait_attach_safe_result_bytes_and_reconcile_failed_ui_ta
     assert cli.main(["status", "--role", "subagent", "--json", "--task-id", running_id]) == 0
     row1 = json.loads(capsys.readouterr().out)["tasks"][0]
     assert row1["result_bytes"] == len(b"progress 1\n")
+    assert "result_has_done" not in row1 and "file_truncated" not in row1
 
-    # Symlinked, hardlinked, and oversized (> 2 MiB) result.md are safely ignored.
+    # Symlinked and hardlinked result.md are safely ignored; oversized sets file_truncated without result_bytes.
     sym_id = db.enqueue_subagent_task("sym", str(project))[0]["id"]
     hl_id = db.enqueue_subagent_task("hl", str(project))[0]["id"]
     big_id = db.enqueue_subagent_task("big", str(project))[0]["id"]
@@ -2551,8 +2552,14 @@ def test_cli_status_and_wait_attach_safe_result_bytes_and_reconcile_failed_ui_ta
         else:
             p.write_bytes(b"x" * (db.MAX_RESULT_BYTES + 1))
     assert cli.main(["status", "--role", "subagent", "--json", "--task-id", sym_id, "--task-id", hl_id, "--task-id", big_id]) == 0
-    for row in json.loads(capsys.readouterr().out)["tasks"]:
-        assert "result_bytes" not in row
+    safety_by_id = {row["id"]: row for row in json.loads(capsys.readouterr().out)["tasks"]}
+    for tid_k in (sym_id, hl_id):
+        assert "result_bytes" not in safety_by_id[tid_k]
+        assert "file_truncated" not in safety_by_id[tid_k]
+        assert "result_has_done" not in safety_by_id[tid_k]
+    assert "result_bytes" not in safety_by_id[big_id]
+    assert safety_by_id[big_id]["file_truncated"] is True
+    assert "result_has_done" not in safety_by_id[big_id]
 
     # 2. status --reconcile promotes failed(ax_invoked_at!=NULL) and failed(17), skips failed(15) & pre-UI failed.
     ui_fail = db.enqueue_subagent_task("ui fail", str(project))[0]["id"]
@@ -2574,7 +2581,73 @@ def test_cli_status_and_wait_attach_safe_result_bytes_and_reconcile_failed_ui_ta
         "--task-id", ui_fail, "--task-id", attn_fail, "--task-id", big_fail, "--task-id", pre_fail,
     ]) == 0
     by_id = {row["id"]: row for row in json.loads(capsys.readouterr().out)["tasks"]}
-    assert by_id[ui_fail]["status"] == "done" and by_id[ui_fail].get("reconciled") is True and "result_bytes" not in by_id[ui_fail]
+    assert by_id[ui_fail]["status"] == "done" and by_id[ui_fail].get("reconciled") is True
+    assert "result_bytes" not in by_id[ui_fail] and "result_has_done" not in by_id[ui_fail]
     assert by_id[attn_fail]["status"] == "done" and by_id[attn_fail].get("reconciled") is True
+    assert "result_bytes" not in by_id[attn_fail] and "result_has_done" not in by_id[attn_fail]
     assert by_id[big_fail]["status"] == "failed" and by_id[big_fail]["result_bytes"] == len(b"finished\nDONE\n")
+    assert by_id[big_fail]["result_has_done"] is True
     assert by_id[pre_fail]["status"] == "failed" and by_id[pre_fail]["result_bytes"] == len(b"finished\nDONE\n")
+    assert by_id[pre_fail]["result_has_done"] is True
+
+
+def test_cli_status_and_wait_attach_tail_result_has_done(tmp_path, healthy, wait_clock, monkeypatch, capsys):
+    monkeypatch.setattr(db.time, "sleep", lambda _: None)
+    project = healthy
+
+    def _make_task(label, status, payload, *, cancel_requested=0):
+        tid = db.enqueue_subagent_task(label, str(project))[0]["id"]
+        with db._transaction(None) as conn:
+            conn.execute(
+                "UPDATE subagent_tasks SET status=?, cancel_requested=? WHERE id=?",
+                (status, cancel_requested, tid),
+            )
+        p = project / ".gemini-task" / tid / "result.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(payload)
+        return tid
+
+    running_id = _make_task("running", "running", b"working...\nDONE\n")
+    done_id = _make_task("done", "done", b"complete\nDONE\n")
+    to_no_done = _make_task("timed out incomplete", "timed_out", b"partial body\n")
+    fail_no_done = _make_task("failed long tail", "failed", b"a" * 5000 + b"DONE")
+    cancel_done = _make_task("cancelled done", "cancelled", b"body\n" * 1000 + b"DONE\n", cancel_requested=1)
+    cancel_bom_done = _make_task("cancelled bom done", "cancelled", b"\xef\xbb\xbfDONE\n", cancel_requested=1)
+    to_big = _make_task("timed out oversized", "timed_out", b"x" * db.MAX_RESULT_BYTES + b"\nDONE\n")
+
+    assert db.check_result_done(project, cancel_bom_done)[0] is True
+
+    all_ids = [running_id, done_id, to_no_done, fail_no_done, cancel_done, cancel_bom_done, to_big]
+    args = ["status", "--role", "subagent", "--json"]
+    for tid in all_ids:
+        args.extend(["--task-id", tid])
+    assert cli.main(args) == 0
+    st = {row["id"]: row for row in json.loads(capsys.readouterr().out)["tasks"]}
+
+    assert st[running_id]["result_bytes"] == len(b"working...\nDONE\n")
+    assert "result_has_done" not in st[running_id] and "file_truncated" not in st[running_id]
+
+    assert "result_bytes" not in st[done_id] and "result_has_done" not in st[done_id] and "file_truncated" not in st[done_id]
+
+    assert st[to_no_done]["result_bytes"] == len(b"partial body\n") and st[to_no_done]["result_has_done"] is False
+    assert st[fail_no_done]["result_bytes"] == 5004 and st[fail_no_done]["result_has_done"] is False
+    assert st[cancel_done]["result_bytes"] == len(b"body\n" * 1000 + b"DONE\n") and st[cancel_done]["result_has_done"] is True
+    assert st[cancel_bom_done]["result_bytes"] == len(b"\xef\xbb\xbfDONE\n") and st[cancel_bom_done]["result_has_done"] is True
+    assert "result_bytes" not in st[to_big] and st[to_big]["file_truncated"] is True and st[to_big]["result_has_done"] is False
+
+    # wait --json on terminal tasks (all non-reconcilable or already done) returns identical progress metadata.
+    terminal_ids = [done_id, to_no_done, fail_no_done, cancel_done, cancel_bom_done, to_big]
+    assert cli.main(["wait", "--json", "--timeout", "2", "--interval", "1", *terminal_ids]) == 0
+    wt = json.loads(capsys.readouterr().out)["tasks"]
+    assert "result_bytes" not in wt[done_id] and "result_has_done" not in wt[done_id] and "file_truncated" not in wt[done_id]
+    assert wt[to_no_done]["result_bytes"] == len(b"partial body\n") and wt[to_no_done]["result_has_done"] is False
+    assert wt[fail_no_done]["result_bytes"] == 5004 and wt[fail_no_done]["result_has_done"] is False
+    assert wt[cancel_done]["result_bytes"] == len(b"body\n" * 1000 + b"DONE\n") and wt[cancel_done]["result_has_done"] is True
+    assert wt[cancel_bom_done]["result_bytes"] == len(b"\xef\xbb\xbfDONE\n") and wt[cancel_bom_done]["result_has_done"] is True
+    assert "result_bytes" not in wt[to_big] and wt[to_big]["file_truncated"] is True and wt[to_big]["result_has_done"] is False
+
+    # wait --json timing out on a running task includes result_bytes only (no result_has_done).
+    assert cli.main(["wait", "--json", "--timeout", "2", "--interval", "1", running_id]) == 1
+    wt_run = json.loads(capsys.readouterr().out)["tasks"][running_id]
+    assert wt_run["result_bytes"] == len(b"working...\nDONE\n")
+    assert "result_has_done" not in wt_run and "file_truncated" not in wt_run

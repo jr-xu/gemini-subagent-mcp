@@ -1272,18 +1272,24 @@ def _validated_task_ids(role, task_ids):
     return list(dict.fromkeys(ids))
 
 
-def _attach_result_bytes(row):
-    if row.get("status") == "done":
+def _attach_result_progress(row):
+    status = row.get("status")
+    if status == "done":
         return row
     cwd, tid = row.get("cwd"), row.get("id")
     if not isinstance(cwd, str) or not cwd or not isinstance(tid, str):
         return row
+    terminal = status in sub_db.TERMINAL_STATUSES
     try:
-        size, capped = sub_db.stat_task_result(Path(cwd), tid)
+        size, capped, has_done = sub_db.inspect_task_result(Path(cwd), tid, check_done=terminal)
     except (OSError, ValueError):
         return row
-    if not capped:
+    if capped:
+        row["file_truncated"] = True
+    else:
         row["result_bytes"] = size
+    if terminal:
+        row["result_has_done"] = bool(has_done)
     return row
 
 
@@ -1339,7 +1345,7 @@ def _status_snapshot(role, args):
     if north:
         reconcile = getattr(args, "reconcile", False)
         snapshot["tasks"] = [
-            _attach_result_bytes(_maybe_reconcile_status_row(row) if reconcile else row)
+            _attach_result_progress(_maybe_reconcile_status_row(row) if reconcile else row)
             for row in snapshot["tasks"]
         ]
     return snapshot
@@ -1483,7 +1489,7 @@ def _poll_tasks(ids, config, mounts, remaining):
             row = {key: task.get(key) for key in _SUBAGENT_FIELDS}
             if reconciled:
                 row["reconciled"] = True
-            tasks[task_id] = _attach_result_bytes(row)
+            tasks[task_id] = _attach_result_progress(row)
         return tasks
 
     argv = ["status", "--role", "subagent", "--json", "--reconcile"]
