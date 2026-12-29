@@ -134,7 +134,7 @@ gemini-subagent install-service --role all \
 | 命令 | 行为 |
 |---|---|
 | `status --vm [--role ROLE] [--cwd DIR] [--limit N] [--task-id ID ...] [--json]` | 查看虚拟机心跳与近期任务，默认每个角色 10 条。可按任务 ID 筛选，目录传宿主机路径 |
-| `wait --vm TASK_ID... [--timeout N] [--interval S] [--json]` | 批量等待子任务进入终态，JSON 中的 `result_path` 映射到宿主机 |
+| `wait --vm TASK_ID... [--any] [--timeout N] [--interval S] [--json]` | 批量等待子任务进入终态（加 `--any` 在首个终态即返回用于流式接力），JSON 中的 `result_path` 映射到宿主机 |
 | `logs --vm [--role ROLE] [TASK_ID]` | 读取虚拟机服务日志或任务结果。默认任务派发面，命令输出用 `--role host` |
 | `clean --vm [--role ROLE] [--keep-days 14] [--keep-min 50] [--dry-run]` | 清理虚拟机终态记录，建议先预览。默认处理两个角色 |
 | `restart --vm` | 默认或 `--role all` 重启宿主机 Tart LaunchAgent，可能中断所有任务。单独传 `--role subagent` 或 `--role host` 只重启对应虚拟机服务 |

@@ -1474,6 +1474,9 @@ def _wait(args):
     missing = []
     last_error = None
     all_terminal = False
+    terminal_ids = []
+    any_terminal = False
+    satisfied = False
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             tasks = _poll_tasks(ids, config, mounts, remaining)
@@ -1482,19 +1485,27 @@ def _wait(args):
         else:
             last_error = None
             missing = [task_id for task_id in ids if task_id not in tasks]
-            all_terminal = not missing and all(task["status"] in sub_db.TERMINAL_STATUSES for task in tasks.values())
-            if missing or all_terminal:
+            terminal_ids = [
+                task_id for task_id in ids if task_id in tasks and tasks[task_id]["status"] in sub_db.TERMINAL_STATUSES
+            ]
+            all_terminal = not missing and len(terminal_ids) == len(ids)
+            any_terminal = not missing and bool(terminal_ids)
+            satisfied = any_terminal if args.any else all_terminal
+            if missing or satisfied:
                 break
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(args.interval, 60, remaining))
 
-    timed_out = not all_terminal and not missing
+    timed_out = not satisfied and not missing
     if args.json:
         report = {
-            "ok": all_terminal, "all_terminal": all_terminal, "timed_out": timed_out,
+            "ok": satisfied, "all_terminal": all_terminal, "timed_out": timed_out,
             "missing": missing, "elapsed_seconds": round(time.monotonic() - started, 3), "tasks": tasks,
         }
+        if args.any:
+            report["any_terminal"] = any_terminal
+            report["terminal_task_ids"] = terminal_ids
         if timed_out and last_error:
             report["error"] = last_error
         _print_json(report)
@@ -1508,7 +1519,7 @@ def _wait(args):
             print(f"Missing tasks: {', '.join(missing)}", file=sys.stderr)
         if timed_out:
             print("Timed out waiting for tasks" + (f": {last_error}" if last_error else ""), file=sys.stderr)
-    return int(not all_terminal)
+    return int(not satisfied)
 
 
 def _operations(args):
@@ -1601,6 +1612,7 @@ def main(argv=None):
     status.add_argument("--task-id", dest="task_ids", action="append", metavar="ID", help="Look up a task (repeatable)")
     wait = commands.add_parser("wait", help="Wait for subagent tasks to reach terminal states")
     wait.add_argument("task_ids", nargs="+", metavar="TASK_ID")
+    wait.add_argument("--any", action="store_true", help="Return as soon as any task reaches a terminal state")
     wait.add_argument("--timeout", type=_positive, default=900, help="Seconds to wait (default 900, max 7200)")
     wait.add_argument("--interval", type=_positive, default=10, help="Seconds between polls (default 10, max 60)")
     logs = commands.add_parser("logs", help="Read service logs or task output")

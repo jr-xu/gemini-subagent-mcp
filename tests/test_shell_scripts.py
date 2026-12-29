@@ -701,6 +701,7 @@ def test_skill_contracts(tmp_path, monkeypatch):
     assert len(skill_text.splitlines()) <= 40
     assert "vm-doctor" in skill_text
     assert "`gemini-subagent wait --vm <task_ids...> --json`" in skill_text
+    assert "`--any`" in skill_text
     assert "`result_path`" in skill_text
     for field in (
         'conv_id=""',

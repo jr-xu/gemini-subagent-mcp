@@ -1531,6 +1531,60 @@ def test_wait_vm_poll_timeout(vm_config, monkeypatch, wait_clock, capsys):
     assert "Timed out" in output.err and "SSH connection lost" in output.err
 
 
+def test_wait_any_local_early_return_timeout_and_missing(tmp_path, monkeypatch, wait_clock, capsys):
+    db.init_db()
+    first, second = [db.enqueue_subagent_task(prompt, str(tmp_path))[0]["id"] for prompt in ("one", "two")]
+    db.complete_subagent_task(second, "done")
+    assert cli.main(["wait", "--any", "--json", first, second, first]) == 0
+    result = json.loads(capsys.readouterr().out)
+    tasks = result.pop("tasks")
+    assert result == {
+        "ok": True, "all_terminal": False, "any_terminal": True,
+        "terminal_task_ids": [second], "timed_out": False, "missing": [], "elapsed_seconds": 0,
+    }
+    assert tasks[first]["status"] == "pending" and tasks[second]["status"] == "done"
+    wait_clock.sleep.assert_not_called()
+
+    # Missing IDs still fail closed even when another task is already terminal.
+    missing = "sub_0_00000000"
+    assert cli.main(["wait", "--any", "--json", second, missing]) == 1
+    miss_result = json.loads(capsys.readouterr().out)
+    assert miss_result["ok"] is False and miss_result["any_terminal"] is False
+    assert miss_result["timed_out"] is False and miss_result["missing"] == [missing]
+    assert miss_result["terminal_task_ids"] == [second]
+
+    # All-active tasks time out cleanly under --any.
+    third = db.enqueue_subagent_task("three", str(tmp_path))[0]["id"]
+    assert cli.main(["wait", "--any", "--json", first, third, "--timeout", "3", "--interval", "2"]) == 1
+    to_result = json.loads(capsys.readouterr().out)
+    assert to_result["ok"] is False and to_result["any_terminal"] is False and to_result["all_terminal"] is False
+    assert to_result["timed_out"] is True and to_result["terminal_task_ids"] == []
+    assert to_result["elapsed_seconds"] == 3
+
+
+def test_wait_vm_any_returns_on_first_terminal_and_maps_paths(vm_config, monkeypatch, wait_clock, capsys):
+    mount = vm_config.mounts[0]
+    first, second = "sub_1_12345678", "sub_2_12345678"
+
+    def poll(s1, s2):
+        rows = [
+            {"id": first, "status": s1, "cwd": mount.guest_path, "result_path": f"{mount.guest_path}/r1.md"},
+            {"id": second, "status": s2, "cwd": mount.guest_path, "result_path": f"{mount.guest_path}/r2.md"},
+        ]
+        return subprocess.CompletedProcess([], 0, json.dumps({"tasks": rows}), "")
+
+    remote = Mock(side_effect=[poll("running", "running"), poll("running", "done")])
+    monkeypatch.setattr(vm_bridge, "run_remote_cli", remote)
+    assert cli.main(["wait", "--vm", "--any", "--json", first, second]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is True and result["any_terminal"] is True and result["all_terminal"] is False
+    assert result["timed_out"] is False and result["terminal_task_ids"] == [second]
+    assert result["elapsed_seconds"] == 10
+    assert result["tasks"][second]["result_path"] == f"{mount.host_path}/r2.md"
+    assert result["tasks"][first]["status"] == "running"
+    assert remote.call_count == 2
+
+
 @pytest.mark.parametrize("flags", [["--vm"], ["--vm-config", "~/vm.json"]])
 def test_vm_status_maps_cwd_and_diagnostics(vm_config, tmp_path, monkeypatch, capsys, flags):
     mount = vm_config.mounts[0]
