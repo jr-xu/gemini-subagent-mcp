@@ -226,6 +226,22 @@ def safe_read_task_result(project_dir: Path, task_id: str, *, max_bytes: int = M
     return safe_read_regular_file(path, max_bytes=max_bytes)
 
 
+def stat_task_result(project_dir: Path, task_id: str, *, max_bytes: int = MAX_RESULT_BYTES) -> tuple[int, bool]:
+    """O(1) safe fstat on result.md using pinned directory fds and O_NOFOLLOW."""
+    if not isinstance(task_id, str) or not SUBAGENT_TASK_ID_RE.fullmatch(task_id):
+        raise ValueError("Invalid subagent task_id")
+    project = Path(project_dir)
+    task_rel = Path(".gemini-task") / task_id
+    with _directory_fd(project) as project_fd, _directory_fd(task_rel, dir_fd=project_fd) as directory:
+        fd = os.open("result.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            _check_regular(info, project / task_rel / "result.md")
+            return info.st_size, info.st_size > max_bytes
+        finally:
+            os.close(fd)
+
+
 def _done_start(text: str) -> int | None:
     text = text.rstrip()
     start = max(text.rfind("\n"), text.rfind("\r")) + 1
@@ -287,13 +303,15 @@ def check_result_done_stable(
 
 
 def is_reconcilable_terminal_task(task: Mapping[str, Any] | None) -> bool:
-    """Only non-cancelled timed_out, interrupted, or continue-limit-exhausted tasks may reconcile late DONE."""
+    """Non-cancelled timed_out, interrupted, or UI-reached non-oversized failed tasks may reconcile late DONE."""
     if not task or task.get("cancel_requested"):
         return False
     status = task.get("status")
     if status in ("timed_out", "interrupted"):
         return True
-    return status == "failed" and task.get("exit_code") == 16
+    if status != "failed" or task.get("exit_code") == 15:
+        return False
+    return task.get("exit_code") in (16, 17) or bool(task.get("ax_invoked_at"))
 
 
 def write_daemon_state(payload: dict, state_dir: StateDir = None) -> Path:
@@ -1192,7 +1210,7 @@ def reconcile_subagent_task_done(
     updated: dict | None = None
     with _transaction(state_dir) as conn:
         prior = conn.execute(
-            "SELECT status, exit_code, cancel_requested FROM subagent_tasks WHERE id=?",
+            "SELECT status, exit_code, cancel_requested, ax_invoked_at FROM subagent_tasks WHERE id=?",
             (task_id,),
         ).fetchone()
         if not prior or not is_reconcilable_terminal_task(dict(prior)):
@@ -1205,7 +1223,14 @@ def reconcile_subagent_task_done(
                       result_path=COALESCE(?, result_path),
                       finished_at=COALESCE(finished_at, ?), updated_at=?
                 WHERE id=? AND cancel_requested=0
-                  AND (status IN ('timed_out', 'interrupted') OR (status='failed' AND exit_code=16))
+                  AND (
+                      status IN ('timed_out', 'interrupted')
+                      OR (
+                          status='failed'
+                          AND COALESCE(exit_code, -1) != 15
+                          AND (exit_code IN (16, 17) OR ax_invoked_at IS NOT NULL)
+                      )
+                  )
             RETURNING *""",
             (result_path, now, now, task_id),
         ).fetchone()

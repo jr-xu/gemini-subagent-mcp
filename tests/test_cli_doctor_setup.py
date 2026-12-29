@@ -2516,3 +2516,65 @@ def test_doctor_and_vm_doctor_expose_landmarks_without_changing_readiness(tmp_pa
     vm_rep = json.loads(capsys.readouterr().out)
     assert vm_rep["ok"] is True and vm_rep["ready"] is True
     assert vm_rep["guest_doctor"]["gemini_app"]["landmarks"] == marks
+
+
+def test_cli_status_and_wait_attach_safe_result_bytes_and_reconcile_failed_ui_tasks(
+    tmp_path, healthy, wait_clock, monkeypatch, capsys
+):
+    monkeypatch.setattr(db.time, "sleep", lambda _: None)
+    project = healthy
+    # 1. Active running task shows growing O(1) result_bytes in status --json and wait --json.
+    running_id = db.enqueue_subagent_task("active", str(project))[0]["id"]
+    with db._transaction(None) as conn:
+        conn.execute("UPDATE subagent_tasks SET status='running' WHERE id=?", (running_id,))
+    run_result = project / ".gemini-task" / running_id / "result.md"
+    run_result.parent.mkdir(parents=True, exist_ok=True)
+    run_result.write_bytes(b"progress 1\n")
+
+    assert cli.main(["status", "--role", "subagent", "--json", "--task-id", running_id]) == 0
+    row1 = json.loads(capsys.readouterr().out)["tasks"][0]
+    assert row1["result_bytes"] == len(b"progress 1\n")
+
+    # Symlinked, hardlinked, and oversized (> 2 MiB) result.md are safely ignored.
+    sym_id = db.enqueue_subagent_task("sym", str(project))[0]["id"]
+    hl_id = db.enqueue_subagent_task("hl", str(project))[0]["id"]
+    big_id = db.enqueue_subagent_task("big", str(project))[0]["id"]
+    target = tmp_path / "secret.md"
+    target.write_bytes(b"secret")
+    for tid_k, mode in ((sym_id, "sym"), (hl_id, "hl"), (big_id, "big")):
+        p = project / ".gemini-task" / tid_k / "result.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if mode == "sym":
+            p.symlink_to(target)
+        elif mode == "hl":
+            os.link(target, p)
+        else:
+            p.write_bytes(b"x" * (db.MAX_RESULT_BYTES + 1))
+    assert cli.main(["status", "--role", "subagent", "--json", "--task-id", sym_id, "--task-id", hl_id, "--task-id", big_id]) == 0
+    for row in json.loads(capsys.readouterr().out)["tasks"]:
+        assert "result_bytes" not in row
+
+    # 2. status --reconcile promotes failed(ax_invoked_at!=NULL) and failed(17), skips failed(15) & pre-UI failed.
+    ui_fail = db.enqueue_subagent_task("ui fail", str(project))[0]["id"]
+    attn_fail = db.enqueue_subagent_task("attn fail", str(project))[0]["id"]
+    big_fail = db.enqueue_subagent_task("big fail", str(project))[0]["id"]
+    pre_fail = db.enqueue_subagent_task("pre fail", str(project))[0]["id"]
+    with db._transaction(None) as conn:
+        conn.execute("UPDATE subagent_tasks SET status='failed', exit_code=13, ax_invoked_at=? WHERE id=?", (db.utc_now_iso(), ui_fail))
+        conn.execute("UPDATE subagent_tasks SET status='failed', exit_code=17 WHERE id=?", (attn_fail,))
+        conn.execute("UPDATE subagent_tasks SET status='failed', exit_code=15, ax_invoked_at=? WHERE id=?", (db.utc_now_iso(), big_fail))
+        conn.execute("UPDATE subagent_tasks SET status='failed', exit_code=13, ax_invoked_at=NULL WHERE id=?", (pre_fail,))
+    for tid_k in (ui_fail, attn_fail, big_fail, pre_fail):
+        p = project / ".gemini-task" / tid_k / "result.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("finished\nDONE\n", encoding="utf-8")
+
+    assert cli.main([
+        "status", "--role", "subagent", "--json", "--reconcile",
+        "--task-id", ui_fail, "--task-id", attn_fail, "--task-id", big_fail, "--task-id", pre_fail,
+    ]) == 0
+    by_id = {row["id"]: row for row in json.loads(capsys.readouterr().out)["tasks"]}
+    assert by_id[ui_fail]["status"] == "done" and by_id[ui_fail].get("reconciled") is True and "result_bytes" not in by_id[ui_fail]
+    assert by_id[attn_fail]["status"] == "done" and by_id[attn_fail].get("reconciled") is True
+    assert by_id[big_fail]["status"] == "failed" and by_id[big_fail]["result_bytes"] == len(b"finished\nDONE\n")
+    assert by_id[pre_fail]["status"] == "failed" and by_id[pre_fail]["result_bytes"] == len(b"finished\nDONE\n")

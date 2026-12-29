@@ -332,7 +332,6 @@ async def dispatch_subagent(
     ] = "",
     model: Annotated[str, none_to(""), Field(description="Optional Gemini.app model name.")] = "",
     timeout_minutes: Annotated[int, none_to(15), Field(description="Task timeout in minutes (1..120).")] = 15,
-    wait_seconds: Annotated[int, none_to(-1), Field(description="Wait seconds (0..max_wait; -1 default).")] = -1,
     request_id: Annotated[str, none_to(""), Field(description="Optional idempotency key.")] = "",
     tool_approval_mode: Annotated[
         Literal["deny", "readonly_only", "allow_host_commands"],
@@ -343,10 +342,7 @@ async def dispatch_subagent(
         bool, none_to(True), Field(description="Require shell command runner readiness.")
     ] = True,
 ) -> CallToolResult:
-    """Queue a Gemini.app task or followup and wait briefly."""
-    started = time.monotonic()
-    wait = _default_wait_seconds() if wait_seconds < 0 else min(wait_seconds, _max_wait_seconds())
-    deadline = started + wait if wait > 0 else None
+    """Queue a Gemini.app task or followup and return immediately."""
     model = model or os.environ.get("SUBAGENT_DEFAULT_MODEL", "")
     try:
         check = await asyncio.to_thread(
@@ -373,20 +369,19 @@ async def dispatch_subagent(
         return _failure("dispatch_subagent", exc)
 
     tid = task["task_id"]
-    logger.info("Queued %s (deduplicated=%s, wait=%ds)", tid, deduplicated, wait)
+    logger.info("Queued %s (deduplicated=%s)", tid, deduplicated)
     response = {"task_id": tid, "status": task["status"], "cwd": task["cwd"], "hint": _poll_hint(tid)}
-    if deduplicated or wait:
+    if deduplicated:
         try:
-            response = await _get_subagent_status_until(tid, deadline=deadline)
+            response = await _get_subagent_status_until(tid, deadline=None)
             if not response["found"]:
                 response = {"poll_error": response["error"]}
         except Exception as exc:
-            logger.exception("Status poll failed after enqueue for %s", tid)
+            logger.exception("Status poll failed after deduplicated enqueue for %s", tid)
             busy = isinstance(exc, sqlite3.OperationalError) and is_db_busy_error(exc)
             response = {"poll_error": "db_busy" if busy else type(exc).__name__}
         if "poll_error" in response:
             response.update(accepted=True, task_id=tid, status="unknown", hint=_poll_hint(tid))
-    if deduplicated:
         response["deduplicated"] = True
     return json_result(response)
 
@@ -454,6 +449,18 @@ def _status(task: dict, *, reconciled: bool = False) -> dict:
             "host_activity": _host_activity(task),
         },
     )
+    if not terminal:
+        try:
+            size, capped = db.stat_task_result(Path(task["cwd"]), tid)
+        except (OSError, ValueError):
+            pass
+        else:
+            result["result_bytes"] = size
+            if capped:
+                result["file_truncated"] = True
+        result["hint"] = _poll_hint(tid)
+        return result
+
     try:
         data, capped = db.safe_read_task_result(Path(task["cwd"]), tid)
     except (OSError, ValueError):
@@ -463,16 +470,13 @@ def _status(task: dict, *, reconciled: bool = False) -> dict:
         result.update(result_lines=len(text.splitlines()), result_bytes=len(data))
         if capped:
             result["file_truncated"] = True
-        if terminal:
-            if task["status"] != "done":
-                result["result_has_done"] = (not capped) and (db._done_start(text) is not None)
-            result["summary"] = text[:_SUMMARY_CHARS]
-            result["truncated"] = capped or len(text) > _SUMMARY_CHARS
-            if result["truncated"]:
-                result["next_read"] = {"task_id": tid, "cursor": _cursor(tid, "result", 0, 0, "", _SUMMARY_CHARS)}
-    if not terminal:
-        result["hint"] = _poll_hint(tid)
-    elif result.get("truncated"):
+        if task["status"] != "done":
+            result["result_has_done"] = (not capped) and (db._done_start(text) is not None)
+        result["summary"] = text[:_SUMMARY_CHARS]
+        result["truncated"] = capped or len(text) > _SUMMARY_CHARS
+        if result["truncated"]:
+            result["next_read"] = {"task_id": tid, "cursor": _cursor(tid, "result", 0, 0, "", _SUMMARY_CHARS)}
+    if result.get("truncated"):
         result["hint"] = "Pass next_read to read_subagent_result."
     elif task["status"] != "done":
         result["hint"] = "Inspect read_subagent_result(source='log') before retrying."

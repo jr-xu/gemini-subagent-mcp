@@ -1272,6 +1272,33 @@ def _validated_task_ids(role, task_ids):
     return list(dict.fromkeys(ids))
 
 
+def _attach_result_bytes(row):
+    if row.get("status") == "done":
+        return row
+    cwd, tid = row.get("cwd"), row.get("id")
+    if not isinstance(cwd, str) or not cwd or not isinstance(tid, str):
+        return row
+    try:
+        size, capped = sub_db.stat_task_result(Path(cwd), tid)
+    except (OSError, ValueError):
+        return row
+    if not capped:
+        row["result_bytes"] = size
+    return row
+
+
+def _maybe_reconcile_status_row(row):
+    status = row.get("status")
+    if status not in ("timed_out", "interrupted") and not (status == "failed" and row.get("exit_code") != 15):
+        return row
+    full = sub_db.get_subagent_task(row["id"])
+    updated, reconciled = sub_db.maybe_reconcile_subagent_task(full)
+    if reconciled and updated is not None:
+        row = {key: updated.get(key) for key in _SUBAGENT_FIELDS}
+        row["reconciled"] = True
+    return row
+
+
 def _status_snapshot(role, args):
     north = role == "subagent"
     module = sub_db if north else host_db
@@ -1309,17 +1336,12 @@ def _status_snapshot(role, args):
             limit = args.limit if north else min(args.limit, 200)
             query += "WHERE (? IS NULL OR cwd = ?) ORDER BY created_at DESC, rowid DESC LIMIT ?"
             snapshot["tasks"] = [dict(row) for row in conn.execute(query, (cwd, cwd, limit))]
-    if north and getattr(args, "reconcile", False):
-        reconciled_rows = []
-        for row in snapshot["tasks"]:
-            if sub_db.is_reconcilable_terminal_task(row):
-                full = sub_db.get_subagent_task(row["id"])
-                updated, reconciled = sub_db.maybe_reconcile_subagent_task(full)
-                if reconciled and updated is not None:
-                    row = {key: updated.get(key) for key in _SUBAGENT_FIELDS}
-                    row["reconciled"] = True
-            reconciled_rows.append(row)
-        snapshot["tasks"] = reconciled_rows
+    if north:
+        reconcile = getattr(args, "reconcile", False)
+        snapshot["tasks"] = [
+            _attach_result_bytes(_maybe_reconcile_status_row(row) if reconcile else row)
+            for row in snapshot["tasks"]
+        ]
     return snapshot
 
 
@@ -1461,7 +1483,7 @@ def _poll_tasks(ids, config, mounts, remaining):
             row = {key: task.get(key) for key in _SUBAGENT_FIELDS}
             if reconciled:
                 row["reconciled"] = True
-            tasks[task_id] = row
+            tasks[task_id] = _attach_result_bytes(row)
         return tasks
 
     argv = ["status", "--role", "subagent", "--json", "--reconcile"]

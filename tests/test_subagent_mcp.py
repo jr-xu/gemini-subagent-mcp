@@ -222,7 +222,6 @@ async def test_wire_contract(session):
             conv_id="",
             model="",
             timeout_minutes=15,
-            wait_seconds=-1,
             request_id="",
             tool_approval_mode="deny",
             host_commands=True,
@@ -244,7 +243,6 @@ async def test_explicit_nulls(session, project):
         conv_id=None,
         model=None,
         timeout_minutes=None,
-        wait_seconds=None,
         request_id=None,
         tool_approval_mode=None,
         host_commands=None,
@@ -596,41 +594,33 @@ async def test_run_db_min_remaining_and_expired_deadline(project, monkeypatch):
     assert await mcp_server._run_db(budgets, deadline=9) == (1750, 1750)
 
 
-async def test_wait_expiry_includes_preflight(session, project, monkeypatch):
-    resolve = ax_client.resolve_mount
-
+async def test_dispatch_returns_immediately_and_status_wait_honors_budget(session, project, monkeypatch):
     now = 0.0
     sleeps = []
-
-    def slow_probe(cwd):
-        nonlocal now
-        now += 0.7
-        return resolve(cwd)
 
     async def sleep(delay):
         nonlocal now
         sleeps.append(delay)
         now += delay
 
-    monkeypatch.setattr(ax_client, "resolve_mount", slow_probe)
     monkeypatch.setattr(mcp_server, "time", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(mcp_server, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep))
-    result = await dispatch(session, project, wait_seconds=2)
-    assert sum(sleeps) == pytest.approx(1.3)
+    queued = await dispatch(session, project)
+    assert sleeps == []
+    assert queued["status"] == "pending" and "Do NOT re-dispatch" in queued["hint"]
+
+    status = await call(session, "get_subagent_status", {"task_id": queued["task_id"], "wait_seconds": 2})
+    assert sum(sleeps) == pytest.approx(2.0)
     assert now == pytest.approx(2.0)
-    assert result["status"] == "pending" and "Do NOT re-dispatch" in result["hint"]
-    assert not db.get_subagent_task(result["task_id"])["cancel_requested"]
+    assert status["status"] == "pending" and "Do NOT re-dispatch" in status["hint"]
+    assert not db.get_subagent_task(queued["task_id"])["cancel_requested"]
 
 
 async def test_wait_allows_concurrent_tools_and_ping(session, project):
-    waiting = asyncio.create_task(dispatch(session, project, wait_seconds=5))
-    async with asyncio.timeout(5.0):
-        while True:
-            listed = await session.call_tool("list_subagent_tasks", {})
-            if listed.content:
-                break
-            await asyncio.sleep(0.02)
-    key = {"task_id": json.loads(listed.content[0].text)["task_id"]}
+    queued = await dispatch(session, project)
+    key = {"task_id": queued["task_id"]}
+    waiting = asyncio.create_task(call(session, "get_subagent_status", {**key, "wait_seconds": 5}))
+    await asyncio.sleep(0.05)
     assert not waiting.done()
     status, item, _ = await asyncio.gather(
         call(session, "get_subagent_status", key),
@@ -651,13 +641,17 @@ async def test_busy_and_poll_errors(session, project, monkeypatch):
         conn.rollback()
     assert not db.list_subagent_tasks()
 
+    first = await dispatch(session, project, request_id="stable")
+    assert first["status"] == "pending"
+
     def locked(task_id):
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(db, "get_subagent_task", locked)
     await call(session, "get_subagent_status", {"task_id": MISSING}, "db_busy")
-    accepted = await dispatch(session, project, wait_seconds=1, request_id="stable")
-    assert accepted["accepted"] and accepted["status"] == "unknown" and accepted["poll_error"] == "db_busy"
+    accepted = await dispatch(session, project, request_id="stable")
+    assert accepted["accepted"] and accepted["deduplicated"] and accepted["status"] == "unknown"
+    assert accepted["poll_error"] == "db_busy"
     assert "Do NOT re-dispatch" in accepted["hint"] and "retryable" not in accepted
 
     def broken(task_id):
@@ -666,7 +660,7 @@ async def test_busy_and_poll_errors(session, project, monkeypatch):
     monkeypatch.setattr(db, "get_subagent_task", broken)
     again = await dispatch(session, project, request_id="stable")
     assert again["poll_error"] == "OSError" and again["deduplicated"] and again["accepted"]
-    assert again["task_id"] == accepted["task_id"] == db.list_subagent_tasks()[0]["id"]
+    assert again["task_id"] == accepted["task_id"] == first["task_id"] == db.list_subagent_tasks()[0]["id"]
 
 
 @pytest.mark.parametrize("terminal", db.TERMINAL_STATUSES)
@@ -799,8 +793,8 @@ async def test_active_status_omits_draft_summary(session, project, active):
     key = {"task_id": tid}
     result = await call(session, "get_subagent_status", key)
     assert result["status"] == active and result["result_path"] == str(path)
-    assert result["result_lines"] == 2 and result["result_bytes"] == len(draft.encode())
-    assert not {"summary", "truncated", "next_read", "file_truncated"}.intersection(result)
+    assert result["result_bytes"] == len(draft.encode())
+    assert not {"result_lines", "summary", "truncated", "next_read", "file_truncated"}.intersection(result)
     assert "get_subagent_status" in result["hint"] and tid in result["hint"]
     assert (await call(session, "read_subagent_result", key))["content"] == draft
 
@@ -957,18 +951,25 @@ async def test_unreadable_bus_cannot_authorize_commands(session, project):
     assert bus.read_bytes() == b"invalid sqlite"
 
 
-async def test_safe_read_cap_is_visible(session, project):
+async def test_safe_read_cap_is_visible(session, project, monkeypatch):
     task, _ = db.enqueue_subagent_task("test", str(project))
     key = {"task_id": task["id"]}
     path = Path(task["result_path"])
     path.parent.mkdir(parents=True)
-    path.write_bytes(b"x" * (2 * 1024 * 1024) + b"hidden")
+    oversized = b"x" * (2 * 1024 * 1024) + b"hidden"
+    path.write_bytes(oversized)
+    orig_read = db.safe_read_task_result
+    monkeypatch.setattr(
+        db, "safe_read_task_result", lambda *a, **kw: pytest.fail("active status must use O(1) fstat, not full read")
+    )
     active = await call(session, "get_subagent_status", key)
-    assert active["file_truncated"] and active["result_lines"] == 1 and active["result_bytes"] == 2 * 1024 * 1024
-    assert not {"summary", "truncated", "next_read"}.intersection(active)
+    assert active["file_truncated"] and active["result_bytes"] == len(oversized)
+    assert not {"result_lines", "summary", "truncated", "next_read"}.intersection(active)
+    monkeypatch.setattr(db, "safe_read_task_result", orig_read)
     db.complete_subagent_task(task["id"], "done", exit_code=0)
     result = await call(session, "get_subagent_status", key)
     assert result["truncated"] and result["file_truncated"] and len(result["summary"]) == 3500
+    assert result["result_lines"] == 1 and result["result_bytes"] == 2 * 1024 * 1024
     page = await call(session, "read_subagent_result", {**key, "search": "hidden"})
     assert page["file_truncated"] and not page["content"] and not page["has_more"]
 
@@ -1261,35 +1262,22 @@ async def test_zero_wait_status_and_enqueue_honor_busy_timeout_ms(session, proje
     monkeypatch.setattr(db, "get_subagent_task", spy_get)
     monkeypatch.setattr(db, "enqueue_subagent_task", spy_enq)
 
-    first = await dispatch(session, project, wait_seconds=0, request_id="busy-test")
+    first = await dispatch(session, project, request_id="busy-test")
     assert observed_enq[-1] == 3500
     await call(session, "get_subagent_status", {"task_id": first["task_id"], "wait_seconds": 0})
     assert observed_get[-1] == 3500
-    # Deduplicated dispatch with wait_seconds=0 must also honor full busy_timeout_ms.
+    # Deduplicated dispatch must also honor full busy_timeout_ms.
     observed_get.clear()
-    dup = await dispatch(session, project, wait_seconds=0, request_id="busy-test")
+    dup = await dispatch(session, project, request_id="busy-test")
     assert dup["deduplicated"] and observed_get[-1] == 3500
 
-    # Preflight may consume nearly or fully the wait. Only polling uses the remaining time.
-    orig_resolve = ax_client.resolve_mount
+    # Waiting status calls clamp DB busy_timeout_ms to remaining wait budget with min_remaining=500ms floor.
     now = 0.0
     monkeypatch.setattr(mcp_server, "time", SimpleNamespace(monotonic=lambda: now))
-
     db.complete_subagent_task(first["task_id"], "done", exit_code=0)
-    for duration in (0.95, 1.1):
-
-        def slow_resolve(cwd, elapsed=duration):
-            nonlocal now
-            now += elapsed
-            return orig_resolve(cwd)
-
-        monkeypatch.setattr(ax_client, "resolve_mount", slow_resolve)
-        observed_enq.clear()
-        observed_get.clear()
-        result = await dispatch(session, project, wait_seconds=1, request_id="busy-test")
-        assert result["deduplicated"] and result["status"] == "done"
-        assert observed_enq == [3500]
-        assert observed_get == [500]
+    observed_get.clear()
+    res = await call(session, "get_subagent_status", {"task_id": first["task_id"], "wait_seconds": 1})
+    assert res["status"] == "done" and observed_get == [1000]
 
 
 async def test_app_only_dispatch_skips_host_quarantine_busy_check(session, project, monkeypatch):
@@ -1414,7 +1402,7 @@ async def test_readonly_mcp_lookups_zero_mutation_and_missing_db(session, projec
 
     before = tree_meta(db_path.parent)
     status = await call(session, "get_subagent_status", {"task_id": tid})
-    assert status["found"] and status["result_lines"] == 1 and "summary" not in status
+    assert status["found"] and status["result_bytes"] == len(b"legacy output\n") and "result_lines" not in status and "summary" not in status
     res_body = await call(session, "read_subagent_result", {"task_id": tid})
     assert res_body["content"] == "legacy output\n"
     log_body = await call(session, "read_subagent_result", {"task_id": tid, "source": "log"})
@@ -1576,16 +1564,28 @@ async def test_health_mount_pool_matches_via_same_workspace_and_db_rejects_nul_p
 
 
 @pytest.mark.parametrize(
-    ("terminal_status", "exit_code"),
-    [("timed_out", 124), ("interrupted", 14), ("failed", 16)],
+    ("terminal_status", "exit_code", "ax_invoked"),
+    [
+        ("timed_out", 124, False),
+        ("interrupted", 14, False),
+        ("failed", 16, False),
+        ("failed", 17, False),
+        ("failed", 13, True),
+        ("failed", None, True),
+    ],
 )
-async def test_late_result_reconciles_eligible_terminal_tasks(session, project, monkeypatch, terminal_status, exit_code):
+async def test_late_result_reconciles_eligible_terminal_tasks(
+    session, project, monkeypatch, terminal_status, exit_code, ax_invoked
+):
     monkeypatch.setattr(db.time, "sleep", lambda _: None)
     tid = (await dispatch(session, project, host_commands=False))["task_id"]
-    conv_id = f"c-reconcile-{terminal_status}"
+    conv_id = f"c-reconcile-{terminal_status}-{exit_code}"
     assert db.lease_pool_entry(conv_id, tid, str(project.parent))
     with db._transaction(None) as conn:
-        conn.execute("UPDATE subagent_tasks SET status='running', conv_id=? WHERE id=?", (conv_id, tid))
+        conn.execute(
+            "UPDATE subagent_tasks SET status='running', conv_id=?, ax_invoked_at=? WHERE id=?",
+            (conv_id, db.utc_now_iso() if ax_invoked else None, tid),
+        )
     db.complete_subagent_task(tid, terminal_status, exit_code=exit_code, error="stopped early")
     # Simulate a lingering pool lease still bound to this task so reconciliation proves lease release.
     with db._transaction(None) as conn:
@@ -1607,11 +1607,12 @@ async def test_late_result_reconciliation_rejects_cancelled_other_failures_and_u
     session, project, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(db.time, "sleep", lambda _: None)
-    # 1. Cancelled, cancelled-interrupted, and non-16 failed must never reconcile; expose result_has_done.
-    for status_name, code, mark_cancel in (
-        ("cancelled", 130, True),
-        ("interrupted", 14, True),
-        ("failed", 13, False),
+    # 1. Cancelled, cancelled-interrupted, pre-UI failed (ax_invoked_at NULL), and oversized failed(15) never reconcile.
+    for status_name, code, mark_cancel, ax_invoked in (
+        ("cancelled", 130, True, True),
+        ("interrupted", 14, True, True),
+        ("failed", 13, False, False),
+        ("failed", 15, False, True),
     ):
         tid = (await dispatch(session, project, host_commands=False))["task_id"]
         if mark_cancel:
@@ -1619,8 +1620,8 @@ async def test_late_result_reconciliation_rejects_cancelled_other_failures_and_u
         if status_name != "cancelled":
             with db._transaction(None) as conn:
                 conn.execute(
-                    "UPDATE subagent_tasks SET status=?, exit_code=?, error='err' WHERE id=?",
-                    (status_name, code, tid),
+                    "UPDATE subagent_tasks SET status=?, exit_code=?, ax_invoked_at=?, error='err' WHERE id=?",
+                    (status_name, code, db.utc_now_iso() if ax_invoked else None, tid),
                 )
         result_path = project / ".gemini-task" / tid / "result.md"
         result_path.parent.mkdir(parents=True, exist_ok=True)

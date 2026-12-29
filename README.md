@@ -107,8 +107,7 @@ gemini-subagent install-service --role all \
   "conv_id": "",
   "request_id": "parser-review-001",
   "host_commands": false,
-  "tool_approval_mode": "deny",
-  "wait_seconds": 0
+  "tool_approval_mode": "deny"
 }
 ```
 
@@ -156,13 +155,13 @@ gemini-subagent install-service --role all \
 
 ## MCP 参考
 
-无默认值的参数必填。以下布尔值采用 JSON 写法。`wait_seconds=-1` 使用派发默认等待，`0` 立即返回。任务派发端默认等待 / 上限为 45 / 55 秒（`SUBAGENT_DEFAULT_WAIT_SECONDS`、`SUBAGENT_MAX_WAIT_SECONDS`；`setup-agent` 为 Antigravity / Codex 写入 120 / 150 秒，并为 Codex 设置 `tool_timeout_sec = 300`），命令执行端为 15 / 17 秒（`GEMINI_BUS_DEFAULT_WAIT_SECONDS`、`GEMINI_BUS_MAX_WAIT_SECONDS`）。
+无默认值的参数必填。以下布尔值采用 JSON 写法。`dispatch_subagent` 始终立即返回，有界等待统一由 `get_subagent_status` 承担；`run_host_command` 中 `wait_seconds=-1` 使用默认等待，`0` 立即返回。任务派发端默认等待 / 上限为 45 / 55 秒（`SUBAGENT_DEFAULT_WAIT_SECONDS`、`SUBAGENT_MAX_WAIT_SECONDS`；`setup-agent` 为 Antigravity / Codex 写入 120 / 150 秒，并为 Codex 设置 `tool_timeout_sec = 300`），命令执行端为 15 / 17 秒（`GEMINI_BUS_DEFAULT_WAIT_SECONDS`、`GEMINI_BUS_MAX_WAIT_SECONDS`）。
 
 ### 任务派发服务（`gemini-subagent`）
 
 | 工具 | 参数及默认值 | 用途 |
 |---|---|---|
-| `dispatch_subagent` | `cwd, prompt, conv_id="", model="", timeout_minutes=15, wait_seconds=-1, request_id="", tool_approval_mode="deny", host_commands=true` | 项目绝对路径，任务时限 1–120 分钟，提示最多 256 KiB |
+| `dispatch_subagent` | `cwd, prompt, conv_id="", model="", timeout_minutes=15, request_id="", tool_approval_mode="deny", host_commands=true` | 立即入队并返回 `task_id`，时限 1–120 分钟，提示最多 256 KiB |
 | `get_subagent_status` | `task_id, wait_seconds=0` | 查询状态、终态摘要与工作区活动 |
 | `read_subagent_result` | `task_id, source="result", start_line=0, end_line=0, search="", max_chars=6000, cursor=""` | 结果或 `log`，每页 256–12000 字符 |
 | `cancel_subagent_task` | `task_id, cancel_host_commands=false` | 请求取消，联动可能误停同工作区其他命令 |
