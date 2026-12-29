@@ -108,8 +108,8 @@ def probe_login_shell_env(
     """
     shell_bin = shell or get_login_shell()
     token = uuid.uuid4().hex
-    start_marker = f"__AGY_BUS_ENV_START_{token}__"
-    end_marker = f"__AGY_BUS_ENV_END_{token}__"
+    start_marker = f"__GEMINI_BUS_ENV_START_{token}__"
+    end_marker = f"__GEMINI_BUS_ENV_END_{token}__"
     script = _build_probe_script(start_marker, end_marker)
     start_bytes = (start_marker + "\n").encode("ascii")
     end_bytes = end_marker.encode("ascii")
@@ -287,12 +287,12 @@ def build_shell_command(command: str) -> list[str]:
 
 
 def parse_allowed_roots(raw: str | None) -> list[str]:
-    """Only an unset AGY_ALLOWED_ROOTS permits an unrestricted worker."""
+    """Only an unset GEMINI_BUS_ALLOWED_ROOTS permits an unrestricted worker."""
     if raw is None:
         return []
     roots, valid = parse_allowed_roots_env(raw)
     if not valid:
-        raise ValueError("AGY_ALLOWED_ROOTS contains invalid entries or no valid absolute paths.")
+        raise ValueError("GEMINI_BUS_ALLOWED_ROOTS contains invalid entries or no valid absolute paths.")
     return roots
 
 

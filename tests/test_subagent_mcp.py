@@ -57,7 +57,7 @@ def private_helper(project, tmp_path, ax_helper, monkeypatch):
 def project(tmp_path, monkeypatch, ax_helper):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setenv("SUBAGENT_STATE_DIR", str(tmp_path / "north"))
-    monkeypatch.setenv("AGY_BUS_DIR", str(tmp_path / "south"))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(tmp_path / "south"))
     monkeypatch.setenv("SUBAGENT_DEFAULT_WAIT_SECONDS", "0")
     monkeypatch.setattr(policy, "_ancestor_commands", lambda: ())
     # The fixture helper is an unstamped shell script without a quarantine attribute.
@@ -306,12 +306,12 @@ async def test_lone_surrogate_rejected_before_io(session, project, monkeypatch, 
 
 
 async def test_recursion_and_kill_switch(session, project, monkeypatch):
-    monkeypatch.setenv("AGY_BUS_IN_HOST_COMMAND", "1")
+    monkeypatch.setenv("GEMINI_BUS_IN_HOST_COMMAND", "1")
     monkeypatch.setenv("SUBAGENT_ALLOW_DISPATCH", "0")
     await dispatch(session, project, "dispatch_disabled")
     monkeypatch.setenv("SUBAGENT_ALLOW_DISPATCH", "1")
     await dispatch(session, project, "recursion_blocked")
-    monkeypatch.delenv("AGY_BUS_IN_HOST_COMMAND")
+    monkeypatch.delenv("GEMINI_BUS_IN_HOST_COMMAND")
     monkeypatch.setenv("APP_SANDBOX_CONTAINER_ID", "com.google.GeminiMacOS.helper")
     blocked = await dispatch(session, project, "recursion_blocked")
     assert blocked["reason"] == "Gemini.app sandbox"
@@ -1101,7 +1101,7 @@ async def test_dispatch_missing_flag_requires_live_daemon(session, project):
 
 
 async def test_health_and_preflight_use_resolved_daemon_security(session, project, monkeypatch):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_ALLOWLIST", "cancel_task")
     state = db.read_daemon_state()
     del state["tool_approval_policy"]
@@ -1124,15 +1124,15 @@ async def test_daemon_readonly_allowlist_and_invalid_approval_cap(session, proje
     monkeypatch.setenv("SUBAGENT_MAX_AUTO_APPROVALS_PER_RUN", "7")
     base = {
         **db.read_daemon_state(),
-        "tool_approval_policy": "readonly_agy_bus",
+        "tool_approval_policy": "readonly_gemini_bus",
         "tool_approval_allowlist": ["cancel_task"],
     }
     del base["max_auto_approvals_per_run"]
     db.write_daemon_state(base)
     approval = (await call(session, "get_subagent_health", {}))["approval_policy"]
     assert approval == {
-        "policy": "readonly_agy_bus",
-        "allowlist": sorted(policy.READONLY_AGY_BUS_TOOLS),
+        "policy": "readonly_gemini_bus",
+        "allowlist": sorted(policy.READONLY_GEMINI_BUS_TOOLS),
         "max_approvals": 7,
     }
     for cap in (-1, "bad", "2", 1.5, None, True, False):
@@ -1148,7 +1148,7 @@ async def test_app_only_preflight_preserves_host_prefix(session, project):
         {
             **db.read_daemon_state(),
             "tool_approval_policy": "allowlist",
-            "tool_approval_allowlist": ["agy-bus:custom_tool"],
+            "tool_approval_allowlist": ["gemini-bus:custom_tool"],
         }
     )
     args = {"tool_approval_mode": "allow_host_commands", "host_commands": False}
@@ -1173,13 +1173,13 @@ async def test_preflight_daemon_allow_dispatch_and_approval_ceiling(session, pro
     await dispatch(session, project, "approval_policy_exceeded", tool_approval_mode="allow_host_commands")
     assert not db.get_db_path().exists()
 
-    # Daemon policy=readonly_agy_bus permits readonly_only (host_commands=True), rejects allow_host_commands and app-only readonly.
+    # Daemon policy=readonly_gemini_bus permits readonly_only (host_commands=True), rejects allow_host_commands and app-only readonly.
     db.write_daemon_state(
         {
             **base,
             "allow_dispatch": True,
-            "tool_approval_policy": "readonly_agy_bus",
-            "tool_approval_allowlist": sorted(policy.READONLY_AGY_BUS_TOOLS),
+            "tool_approval_policy": "readonly_gemini_bus",
+            "tool_approval_allowlist": sorted(policy.READONLY_GEMINI_BUS_TOOLS),
             "max_auto_approvals_per_run": 10,
         }
     )
@@ -1324,7 +1324,7 @@ async def test_health_exposes_allow_fresh_conversation(session, project):
 async def test_cancel_surfaces_host_activity_unavailable_on_broken_bus_paths(session, project, tmp_path, monkeypatch, case):
     tid = (await dispatch(session, project, host_commands=False))["task_id"]
     bus_dir = tmp_path / f"bus_{case}"
-    monkeypatch.setenv("AGY_BUS_DIR", str(bus_dir))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(bus_dir))
     if case == "broken_db_symlink":
         bus_dir.mkdir()
         (bus_dir / "bus.db").symlink_to(tmp_path / "nonexistent_bus.db")

@@ -84,8 +84,8 @@ shared = [
     home+"/.claude.json", home+"/.cursor/mcp.json",
     home+"/.agents/skills", home+"/.codex/skills", home+"/.claude/skills", home+"/.cursor/skills",
 ]
-protected = [home+"/.local/share/agy-bus", home+"/.local/state/agy-bus"]
-bus = os.environ.get("AGY_BUS_DIR", "").strip()
+protected = [home+"/.local/share/gemini-bus", home+"/.local/state/gemini-bus"]
+bus = os.environ.get("GEMINI_BUS_DIR", "").strip()
 if bus:
     protected.append(os.path.expanduser(bus))
 
@@ -102,7 +102,7 @@ else:
 
 for path in checked:
     real = os.path.realpath(path)
-    if real != os.path.normpath(path) or "agy-bus" in real.casefold().split("/"):
+    if real != os.path.normpath(path) or "gemini-bus" in real.casefold().split("/"):
         sys.exit("Refusing redirected or protected path: "+path)
 if any(contains(dest, path) for path in shared):
     sys.exit("Unsafe installation directory" if action == "install" else "Refusing to remove a shared directory")

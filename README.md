@@ -10,7 +10,7 @@
 共享目录  宿主机项目目录 ↔ VirtioFS ↔ 虚拟机 Connected Folder
 ```
 
-这里的 `--role host` 指负责执行命令的 worker（`agy-bus` 命令执行服务），在该架构中它运行于**虚拟机内**。命令以虚拟机登录用户身份执行，共享目录内的改动会直接写回宿主机。先阅读[安全边界](SECURITY.md)。
+这里的 `--role host` 指负责执行命令的 worker（`gemini-bus` 命令执行服务），在该架构中它运行于**虚拟机内**。命令以虚拟机登录用户身份执行，共享目录内的改动会直接写回宿主机。先阅读[安全边界](SECURITY.md)。
 
 ## 快速开始
 
@@ -53,7 +53,7 @@ bash install.sh --role all --allowed-roots "/Volumes/My Shared Files/project"
 
 1. 在 Gemini.app 的 Connected Folders 中逐个连接虚拟机共享挂载点。若需要多个 worker 允许根，用冒号分隔绝对路径。
 2. 在虚拟机「系统设置 → 隐私与安全性 → 辅助功能」只授权安装目录中的 `GeminiSubagent.app`，默认路径为 `~/.local/share/gemini-subagent/GeminiSubagent.app`。若有按应用控制选项，允许它操作 Gemini.app。无需授权终端、IDE 或 worker。
-3. 在 Gemini.app Local MCP 中只注册命令执行服务 `agy-bus`，命令为虚拟机内的 `/Users/<vm_user>/.local/bin/gemini-subagent-host-mcp`。调用 `get_host_info` 确认 worker 及允许根。禁止向 Gemini.app 注册任务派发 MCP（`gemini-subagent-mcp`）或委托技能。
+3. 在 Gemini.app Local MCP 中只注册命令执行服务 `gemini-bus`，命令为虚拟机内的 `/Users/<vm_user>/.local/bin/gemini-subagent-host-mcp`。调用 `get_host_info` 确认 worker 及允许根。禁止向 Gemini.app 注册任务派发 MCP（`gemini-subagent-mcp`）或委托技能。
 4. 重启 daemon，等候心跳。检查下面输出中的 `gemini_app.active_user_alias`。
 
 ```bash
@@ -94,7 +94,7 @@ gemini-subagent install-service --role all \
   --allowed-roots "/Volumes/My Shared Files/project" --approval-policy deny
 ```
 
-- `--role subagent`（默认）或 `all` 支持 `--max-concurrent-tasks N`、`--approval-policy deny|readonly_agy_bus|allowlist`、`--approval-allowlist TOOLS`（逗号分隔）和 `--allow-unrestricted-roots`。最后一项允许 daemon 接受空根列表，MCP 还会独立校验，建议始终显式配置根目录。不要为通过预检而放宽权限。
+- `--role subagent`（默认）或 `all` 支持 `--max-concurrent-tasks N`、`--approval-policy deny|readonly_gemini_bus|allowlist`、`--approval-allowlist TOOLS`（逗号分隔）和 `--allow-unrestricted-roots`。最后一项允许 daemon 接受空根列表，MCP 还会独立校验，建议始终显式配置根目录。不要为通过预检而放宽权限。
 - `--role host` 或 `all` 支持 `--max-workers N`、`--allowed-roots PATHS`。显式参数覆盖已有值。省略参数时保留原 plist 中的设置。未配根时直接调用命令执行服务可能不受目录限制。
 - `install-service` 和 `install-vm-service` 都支持 `--dry-run` 和 `--no-load`。
 
@@ -116,7 +116,7 @@ gemini-subagent install-service --role all \
 
 ## 客户端与配置
 
-`setup-agent --agent all --vm` 向四个外部客户端写入任务派发命令的绝对路径和 `["--vm"]` 参数。也可单选下表中的客户端，先用 `--dry-run` 预览。VM 配置会刷新 `PATH` 和两个等待时间，移除本地 `AGY_BUS_DIR` 与 `SUBAGENT_STATE_DIR`，保留其他自定义字符串环境项。Codex 还设置 `tool_timeout_sec = 300`。
+`setup-agent --agent all --vm` 向四个外部客户端写入任务派发命令的绝对路径和 `["--vm"]` 参数。也可单选下表中的客户端，先用 `--dry-run` 预览。VM 配置会刷新 `PATH` 和两个等待时间，移除本地 `GEMINI_BUS_DIR` 与 `SUBAGENT_STATE_DIR`，保留其他自定义字符串环境项。Codex 还设置 `tool_timeout_sec = 300`。
 
 | 客户端 | 用户配置 | [委托技能](skills/gemini-subagent/SKILL.md) |
 |---|---|---|
@@ -156,7 +156,7 @@ gemini-subagent install-service --role all \
 
 ## MCP 参考
 
-无默认值的参数必填。以下布尔值采用 JSON 写法。`wait_seconds=-1` 使用派发默认等待，`0` 立即返回。任务派发端默认等待 / 上限为 45 / 55 秒（`SUBAGENT_DEFAULT_WAIT_SECONDS`、`SUBAGENT_MAX_WAIT_SECONDS`；`setup-agent` 为 Antigravity / Codex 写入 120 / 150 秒，并为 Codex 设置 `tool_timeout_sec = 300`），命令执行端为 15 / 17 秒（`AGY_DEFAULT_WAIT_SECONDS`、`AGY_MAX_WAIT_SECONDS`）。
+无默认值的参数必填。以下布尔值采用 JSON 写法。`wait_seconds=-1` 使用派发默认等待，`0` 立即返回。任务派发端默认等待 / 上限为 45 / 55 秒（`SUBAGENT_DEFAULT_WAIT_SECONDS`、`SUBAGENT_MAX_WAIT_SECONDS`；`setup-agent` 为 Antigravity / Codex 写入 120 / 150 秒，并为 Codex 设置 `tool_timeout_sec = 300`），命令执行端为 15 / 17 秒（`GEMINI_BUS_DEFAULT_WAIT_SECONDS`、`GEMINI_BUS_MAX_WAIT_SECONDS`）。
 
 ### 任务派发服务（`gemini-subagent`）
 
@@ -169,7 +169,7 @@ gemini-subagent install-service --role all \
 | `list_subagent_tasks` | `limit=10, status="", cwd=""` | 查最近任务，1–200 条 |
 | `get_subagent_health` | `cwd=""` | 查 `db_ok`、AX、服务和目录策略 |
 
-### 命令执行服务（`agy-bus`）
+### 命令执行服务（`gemini-bus`）
 
 | 工具 | 参数及默认值 | 用途 |
 |---|---|---|
@@ -186,7 +186,3 @@ gemini-subagent install-service --role all \
 - 任务派发端将任务提示写入 `<cwd>/.gemini-task/<task_id>/brief.md`。要求逐步写 `result.md`，完成后最后一行单独写 `DONE`。聊天回复不能代替结果文件。按 `next_read` 续读，再用 `next_cursor` 翻页；读取每任务日志（`SUBAGENT_STATE_DIR/logs/<task_id>.log`）传 `source="log"`，翻页时须同时重复 `source="log"` 与 `cursor=next_cursor`。行号从 1 起，结束行包含在内，0 表示默认边界。`file_truncated` 表示已触及文件读取上限。
 - 续办使用原 `conv_id` 和新的请求 ID。`model` 可覆盖 `SUBAGENT_DEFAULT_MODEL`，没有 thinking-effort 调节参数。锁屏、显示器休眠或 TCC 拒绝时 AX 操作会受阻，不会自动解锁。恢复桌面后先查原任务。
 - `tool_approval_mode` 默认 `deny`，另有 `readonly_only`、`allow_host_commands`，不可超过 daemon 在 `subagent_state.json` 中声明的审批上限（超限会在预检失败）。待确认时先检查卡片、策略及任务日志 `logs/<task_id>.log`。不要为消除等待而放宽权限。
-
-## 兼容性附录 · 已有 agy-bus v2.1.0 worker
-
-虚拟机内已运行 `com.local.agy-bus.worker` 时，用 `bash install.sh --role subagent` 只安装任务派发服务，保留原 Local MCP 注册。确认共用同一 `AGY_BUS_DIR` 且旧 worker 允许虚拟机项目根。任务派发端可只读查询兼容的 v2 总线。避免在同一总线上运行两个 worker，切换到新 worker 前先停旧服务并备份，写入初始化可迁移至 v3。

@@ -40,24 +40,24 @@ LEGACY_COLUMNS = {
 def bus(tmp_path, monkeypatch):
     directory = tmp_path / "bus #1?"
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("AGY_BUS_DIR", str(directory))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(directory))
     return directory
 
 
 def test_paths_and_launch_agent(tmp_path, bus, monkeypatch):
     assert db.get_bus_dir() == bus
     assert db.get_bus_dir(tmp_path) == tmp_path
-    monkeypatch.delenv("AGY_BUS_DIR")
-    assert db.get_bus_dir() == tmp_path / ".local/state/agy-bus"
+    monkeypatch.delenv("GEMINI_BUS_DIR")
+    assert db.get_bus_dir() == tmp_path / ".local/state/gemini-bus"
     assert not db.get_bus_dir().exists()
     template = Path(worker.__file__).with_name("worker.plist.example").read_bytes()
     plist = plistlib.loads(template)
     assert plist["Label"] == "com.local.gemini-subagent.worker"
     assert plist["ProgramArguments"] == ["__WORKER_BIN__"]
-    assert plist["EnvironmentVariables"]["AGY_MAX_WORKERS"] == "4"
-    assert plist["ExitTimeOut"] >= int(plist["EnvironmentVariables"]["AGY_TASK_TIMEOUT"]) + 10
+    assert plist["EnvironmentVariables"]["GEMINI_BUS_MAX_WORKERS"] == "4"
+    assert plist["ExitTimeOut"] >= int(plist["EnvironmentVariables"]["GEMINI_BUS_TASK_TIMEOUT"]) + 10
     assert plist["Umask"] == 0o077
-    assert b".agy_bus" not in template
+    assert b".gemini_bus" not in template
 
 
 def test_v3_schema_permissions_and_lock(bus):
@@ -606,7 +606,7 @@ def test_activity_window_overlap_and_limits(tmp_path):
             [
                 ("old", "shell", "old", sub, None, "failed", old, old, at(50), 1),
                 ("foreign", "shell", "other", sub, other, "failed", since, since, at(59), 1),
-                ("legacy", "agy", "other", sub, None, "running", since, since, at(58), None),
+                ("legacy", "legacy", "other", sub, None, "running", since, since, at(58), None),
                 ("one", "shell", "true", sub, None, "done", since, since, at(1), 0),
                 ("two", "shell", "false", sub, root, "failed", at(2), at(2), at(3), 1),
                 ("three", "shell", "sleep\t 10", sub, root, "timed_out", since, at(1), at(4), 124),
@@ -945,7 +945,7 @@ def test_idle_poll_skips_write_transactions_and_rejects_only_pending_legacy(tmp_
 
     legacy, running, shell = [db.enqueue_command("true", str(tmp_path))[0]["id"] for _ in range(3)]
     with closing(db.connect_db()) as conn:
-        conn.execute("UPDATE tasks SET kind = 'agy' WHERE id IN (?, ?)", (legacy, running))
+        conn.execute("UPDATE tasks SET kind = 'legacy' WHERE id IN (?, ?)", (legacy, running))
         conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (running,))
     statements.clear()
     assert db.reject_legacy_tasks() == 1
@@ -1122,8 +1122,8 @@ def _finished(task_id):
 
 @pytest.fixture
 def runner(bus, tmp_path, monkeypatch):
-    monkeypatch.setenv("AGY_BUS_IN_HOST_COMMAND", "0")
-    monkeypatch.setenv("AGY_BUS_HOST_TASK_ID", "parent")
+    monkeypatch.setenv("GEMINI_BUS_IN_HOST_COMMAND", "0")
+    monkeypatch.setenv("GEMINI_BUS_HOST_TASK_ID", "parent")
     config = worker.WorkerConfig(
         bus_dir=bus,
         allowed_roots=[str(tmp_path)],
@@ -1210,7 +1210,7 @@ def test_running_cancel_uses_main_loop_batch_and_events(runner, tmp_path, monkey
 
     def batch(*args, **kwargs):
         assert kwargs["conn"] is not None
-        assert not threading.current_thread().name.startswith("agy-bus-worker")
+        assert not threading.current_thread().name.startswith("gemini-bus-worker")
         requested = read_batch(*args, **kwargs)
         batches.append(requested)
         return requested
@@ -1282,7 +1282,7 @@ def test_worker_child_permissions_under_private_umask(bus, tmp_path):
 
 
 def test_worker_child_env_and_log_reading(runner, tmp_path):
-    command = """printf '%s %s\\n' "$AGY_BUS_IN_HOST_COMMAND" "$AGY_BUS_HOST_TASK_ID"; echo 中文 >&2"""
+    command = """printf '%s %s\\n' "$GEMINI_BUS_IN_HOST_COMMAND" "$GEMINI_BUS_HOST_TASK_ID"; echo 中文 >&2"""
     assert env.build_shell_command(command) == ["/bin/bash", "-c", command]
     for _ in range(2):
         task, _ = db.enqueue_command(command, str(tmp_path))
@@ -1291,8 +1291,8 @@ def test_worker_child_env_and_log_reading(runner, tmp_path):
         assert output.read_output(tid, end_line=1)["content"] == f"1:0 1 {tid}\n"
         assert output.read_output(tid, search="中文", context_lines=0)["content"] == "2:0 中文\n"
         assert stat.S_IMODE(db.derive_log_path(tid).stat().st_mode) == 0o600
-    assert runner._exec_env["AGY_BUS_HOST_TASK_ID"] == "parent"
-    assert runner._exec_env["AGY_BUS_IN_HOST_COMMAND"] == "0"
+    assert runner._exec_env["GEMINI_BUS_HOST_TASK_ID"] == "parent"
+    assert runner._exec_env["GEMINI_BUS_IN_HOST_COMMAND"] == "0"
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -1638,7 +1638,7 @@ async def test_mcp_stdio_jsonrpc_and_private_log(bus):
         send("initialize", id=1, params={
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"},
         })
-        assert (await response(1))["serverInfo"]["name"] == "agy-bus"
+        assert (await response(1))["serverInfo"]["name"] == "gemini-bus"
         send("notifications/initialized")
         send("tools/list", id=2, params={})
         assert "run_host_command" in {tool["name"] for tool in (await response(2))["tools"]}
@@ -1702,7 +1702,7 @@ async def test_mcp_list_tasks_clamps_limit(tmp_path, mcp_session):
 @pytest.mark.anyio
 async def test_mcp_wire_contract(mcp_session):
     init = await mcp_session.initialize()
-    assert init.serverInfo.name == "agy-bus" and init.serverInfo.version == "2.1.0"
+    assert init.serverInfo.name == "gemini-bus" and init.serverInfo.version == "2.1.0"
     assert (await mcp_session.list_prompts()).prompts == []
     assert (await mcp_session.list_resources()).resources == []
     response = await mcp_session.list_tools()
@@ -1812,7 +1812,7 @@ def test_host_info_quarantine_unknown_on_db_error(tmp_path, monkeypatch, failure
         db.get_db_path().write_bytes(b"not a SQLite database")
     else:
         db.init_db()
-        monkeypatch.setenv("AGY_MCP_DB_BUSY_TIMEOUT_MS", "100")
+        monkeypatch.setenv("GEMINI_BUS_MCP_DB_BUSY_TIMEOUT_MS", "100")
         Path(f"{db.get_db_path()}-journal").write_bytes(b"active")
     info = mcp_call(mcp_server.get_host_info, cwd=str(tmp_path))
     assert info["quarantine_unknown"] is True
@@ -1918,7 +1918,7 @@ async def test_mcp_results_and_errors(runner, tmp_path, mcp_session):
 @pytest.mark.parametrize("configured, expected", [(None, 2000), ("3400", 3400)])
 def test_mcp_single_status_read_uses_full_busy_timeout(tmp_path, monkeypatch, configured, expected):
     if configured is not None:
-        monkeypatch.setenv("AGY_MCP_DB_BUSY_TIMEOUT_MS", configured)
+        monkeypatch.setenv("GEMINI_BUS_MCP_DB_BUSY_TIMEOUT_MS", configured)
     task, _ = db.enqueue_command("true", str(tmp_path), request_id="repeat")
     get_task = db.get_task
     budgets = []
@@ -1979,7 +1979,7 @@ def test_symlinked_bus_dir_rejected_everywhere(tmp_path, monkeypatch):
     sym_bus.symlink_to(real_bus)
 
     assert db.get_bus_dir(sym_bus) == sym_bus
-    monkeypatch.setenv("AGY_BUS_DIR", str(sym_bus))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(sym_bus))
     assert db.get_bus_dir() == sym_bus
 
     with pytest.raises(OSError):
@@ -2451,9 +2451,9 @@ def test_find_matching_quarantine_ancestor_and_apfs_case(tmp_path, monkeypatch):
 
 
 def test_cli_hints_use_current_doctor_and_unlock_commands(bus, tmp_path, monkeypatch):
-    # CLI hint strings reference gemini-subagent, not agy-bus.
+    # CLI hint strings reference gemini-subagent, not gemini-bus.
     offline_hint = mcp_server._build_hint({"id": "task_1_deadbeef", "status": "pending", "cwd": str(tmp_path)}, None)
-    assert offline_hint and "gemini-subagent doctor" in offline_hint and "agy-bus" not in offline_hint
+    assert offline_hint and "gemini-subagent doctor" in offline_hint and "gemini-bus" not in offline_hint
 
     db.init_db(bus)
     db.write_host_state({"heartbeat_at": db.utc_now_iso()}, bus_dir=bus)
@@ -2463,9 +2463,9 @@ def test_cli_hints_use_current_doctor_and_unlock_commands(bus, tmp_path, monkeyp
     db.set_task_pid(claimed["id"], 99999, bus_dir=bus)
     monkeypatch.setattr(db, "_is_pgid_alive", lambda pid: True)
     rec = db.recover_stale_tasks(bus_dir=bus)
-    assert "gemini-subagent unlock" in rec[0]["summary"] and "agy-bus unlock" not in rec[0]["summary"]
+    assert "gemini-subagent unlock" in rec[0]["summary"] and "gemini-bus unlock" not in rec[0]["summary"]
     q_hint = mcp_server._build_hint({"id": t["id"], "status": "pending", "cwd": str(tmp_path)}, None)
-    assert q_hint and "gemini-subagent unlock" in q_hint and "agy-bus unlock" not in q_hint
+    assert q_hint and "gemini-subagent unlock" in q_hint and "gemini-bus unlock" not in q_hint
 
 
 def test_worker_lock_rejects_fifos_and_symlinks(bus, tmp_path):
@@ -2616,33 +2616,33 @@ def test_host_state_retains_quarantine_during_db_errors(bus, tmp_path, monkeypat
 
 def test_worker_tuning_fallbacks_and_allowed_roots(bus, monkeypatch, caplog):
     invalid = {
-        "AGY_POLL_INTERVAL": "NaN",
-        "AGY_MAX_WORKERS": "",
-        "AGY_MAX_WORKSPACE_PROBES_PER_TICK": "many",
-        "AGY_TASK_TIMEOUT": "1.5",
-        "AGY_QUEUE_TTL": "bad",
-        "AGY_MAX_LOG_BYTES": " ",
-        "AGY_NOTIFY_MIN_SECONDS": "-inf",
-        "AGY_HEARTBEAT_INTERVAL": "Inf",
-        "AGY_RETENTION_DAYS": "none",
-        "AGY_RETENTION_MIN": "NaN",
+        "GEMINI_BUS_POLL_INTERVAL": "NaN",
+        "GEMINI_BUS_MAX_WORKERS": "",
+        "GEMINI_BUS_MAX_WORKSPACE_PROBES_PER_TICK": "many",
+        "GEMINI_BUS_TASK_TIMEOUT": "1.5",
+        "GEMINI_BUS_QUEUE_TTL": "bad",
+        "GEMINI_BUS_MAX_LOG_BYTES": " ",
+        "GEMINI_BUS_NOTIFY_MIN_SECONDS": "-inf",
+        "GEMINI_BUS_HEARTBEAT_INTERVAL": "Inf",
+        "GEMINI_BUS_RETENTION_DAYS": "none",
+        "GEMINI_BUS_RETENTION_MIN": "NaN",
     }
-    monkeypatch.delenv("AGY_ALLOWED_ROOTS", raising=False)
+    monkeypatch.delenv("GEMINI_BUS_ALLOWED_ROOTS", raising=False)
     for name, value in invalid.items():
         monkeypatch.setenv(name, value)
     config = worker.WorkerConfig.from_env()
     defaults = worker.WorkerConfig(bus)
     for name in invalid:
-        field = name.removeprefix("AGY_").lower()
+        field = name.removeprefix("GEMINI_BUS_").lower()
         assert getattr(config, field) == getattr(defaults, field)
         assert f"Invalid {name}=" in caplog.text
 
-    monkeypatch.setenv("AGY_POLL_INTERVAL", "0.001")
-    monkeypatch.setenv("AGY_MAX_WORKERS", "0")
-    monkeypatch.setenv("AGY_MAX_LOG_BYTES", "2048")
+    monkeypatch.setenv("GEMINI_BUS_POLL_INTERVAL", "0.001")
+    monkeypatch.setenv("GEMINI_BUS_MAX_WORKERS", "0")
+    monkeypatch.setenv("GEMINI_BUS_MAX_LOG_BYTES", "2048")
     config = worker.WorkerConfig.from_env()
     assert (config.poll_interval, config.max_workers, config.max_log_bytes) == (0.05, 1, 2048)
-    monkeypatch.setenv("AGY_ALLOWED_ROOTS", "relative/only")
+    monkeypatch.setenv("GEMINI_BUS_ALLOWED_ROOTS", "relative/only")
     with pytest.raises(ValueError, match="no valid absolute paths"):
         worker.WorkerConfig.from_env()
 
@@ -2741,12 +2741,12 @@ def test_worker_security_controls_ttl_env_and_wait_clamping(bus, tmp_path, monke
     probed_bad, degraded_bad, reason_bad = env.probe_login_shell_env(shell="/nonexistent/shell", timeout=0.5)
     assert probed_bad == {} and degraded_bad and reason_bad
 
-    # AGY_MAX_WAIT_SECONDS / AGY_DEFAULT_WAIT_SECONDS clamping.
-    monkeypatch.setenv("AGY_MAX_WAIT_SECONDS", "5")
+    # GEMINI_BUS_MAX_WAIT_SECONDS / GEMINI_BUS_DEFAULT_WAIT_SECONDS clamping.
+    monkeypatch.setenv("GEMINI_BUS_MAX_WAIT_SECONDS", "5")
     assert mcp_server._max_wait_seconds() == 15
-    monkeypatch.setenv("AGY_MAX_WAIT_SECONDS", "999")
+    monkeypatch.setenv("GEMINI_BUS_MAX_WAIT_SECONDS", "999")
     assert mcp_server._max_wait_seconds() == 120
-    monkeypatch.setenv("AGY_DEFAULT_WAIT_SECONDS", "500")
+    monkeypatch.setenv("GEMINI_BUS_DEFAULT_WAIT_SECONDS", "500")
     assert mcp_server._default_wait_seconds() == 120
 
     # allow_host_commands=False rejects without spawning.
@@ -3100,7 +3100,7 @@ def test_disallowed_paths_skip_git_probe_and_hide_existence(bus, tmp_path, monke
     w_roots.execute_task(c_out)
     r_out = db.get_task(t_missing_out["id"], bus_dir=bus)
     assert r_out["status"] == "failed" and r_out["exit_code"] == -3
-    assert "AGY_ALLOWED_ROOTS" in r_out["summary"]
+    assert "GEMINI_BUS_ALLOWED_ROOTS" in r_out["summary"]
 
     # 4. Nonexistent path inside allowed_roots returns exit_code=-2.
     c_in = db.claim_next_task(bus_dir=bus)
@@ -3493,7 +3493,7 @@ def test_migrate_schema_drops_legacy_indexes_rebuilds_required_and_coalesces_nul
 
     row = db.get_task("task_1_deadbeef", bus_dir=bus)
     assert row is not None
-    assert row["kind"] == "agy" and row["status"] == "failed"
+    assert row["kind"] == "legacy" and row["status"] == "failed"
     assert row["prompt"] == "" and row["cwd"] == "" and row["log_path"] == ""
     assert row["cancel_requested"] is False and row["log_capped"] is False and row["truncated"] is False
     assert row["created_at"] == "" and row["updated_at"] == ""
@@ -3537,7 +3537,7 @@ def test_subagent_allow_nested_stripped_from_worker_and_build_env(bus, tmp_path,
     monkeypatch.setenv("SUBAGENT_ALLOW_NESTED", "1")
     db.init_db(bus)
     task, _ = db.enqueue_command(
-        'printf "%s|%s\\n" "${SUBAGENT_ALLOW_NESTED-unset}" "$AGY_BUS_IN_HOST_COMMAND"',
+        'printf "%s|%s\\n" "${SUBAGENT_ALLOW_NESTED-unset}" "$GEMINI_BUS_IN_HOST_COMMAND"',
         str(tmp_path),
         workspace_key=str(tmp_path),
         bus_dir=bus,
@@ -3869,8 +3869,8 @@ def test_request_id_fallback_fingerprint_ws_key_control_chars_and_server_version
     with pytest.raises(ValueError, match="workspace_key must not contain control characters"):
         db.enqueue_command("echo hi", cwd, workspace_key=str(ws_link), bus_dir=bus)
 
-    assert "agy-bus v2.1.0" in mcp_server.SERVER_INSTRUCTIONS
-    assert "agy-bus v2.0" not in mcp_server.SERVER_INSTRUCTIONS
+    assert "gemini-bus v2.1.0" in mcp_server.SERVER_INSTRUCTIONS
+    assert "gemini-bus v2.0" not in mcp_server.SERVER_INSTRUCTIONS
 
 
 def test_refresh_quarantine_fails_closed_on_corrupt_non_zero_pgids(bus, tmp_path, monkeypatch):
@@ -3976,7 +3976,7 @@ def test_all_write_paths_reject_in_place_future_schema_when_cache_warm(bus, tmp_
     legacy, _ = db.enqueue_command("echo legacy", cwd, workspace_key=cwd, bus_dir=bus)
     db.claim_next_task(bus_dir=bus)  # claims pending -> running
     with closing(db.connect_db(bus)) as conn:
-        conn.execute("UPDATE tasks SET kind = 'agy' WHERE id = ?", (legacy["id"],))
+        conn.execute("UPDATE tasks SET kind = 'legacy' WHERE id = ?", (legacy["id"],))
         conn.execute("UPDATE tasks SET queue_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?", (running["id"],))
     db.quarantine_workspace(str(tmp_path / "q"), "task_1_deadbeef", 12345, "test", bus_dir=bus)
     monkeypatch.setattr(db, "_is_pgid_alive", lambda pid: False)

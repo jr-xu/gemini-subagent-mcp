@@ -9,7 +9,7 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
-    prefixes = ("AGY_", "SUBAGENT_", "GEMINI_SUBAGENT_", "APP_SANDBOX_CONTAINER_ID")
+    prefixes = ("GEMINI_BUS_", "SUBAGENT_", "GEMINI_SUBAGENT_", "APP_SANDBOX_CONTAINER_ID")
     for key in tuple(os.environ):
         if key.startswith(prefixes) and key != "GEMINI_SUBAGENT_TEST_SWIFT_HELPER":
             monkeypatch.delenv(key)

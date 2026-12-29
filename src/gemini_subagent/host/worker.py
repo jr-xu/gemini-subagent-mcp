@@ -1,4 +1,4 @@
-"""Single-instance background host command worker for agy-bus.
+"""Single-instance background host command worker for gemini-bus.
 
 Polls the SQLite WAL queue, serializes tasks per Git worktree root while
 running distinct workspaces concurrently, enforces a deterministic three-tier
@@ -41,7 +41,7 @@ from gemini_subagent.mcp_common import (
 
 def _configure_logging() -> None:
     configure_service_logging(
-        tag="agy-bus-worker",
+        tag="gemini-bus-worker",
         logger_name=__name__,
         get_logs_dir=db.get_logs_dir,
         filename="worker.log",
@@ -127,24 +127,24 @@ class WorkerConfig:
     def from_env(cls) -> "WorkerConfig":
         return cls(
             bus_dir=db.get_bus_dir(),
-            poll_interval=_env_float("AGY_POLL_INTERVAL", DEFAULT_POLL_INTERVAL, min_value=0.05),
-            max_workers=_env_int("AGY_MAX_WORKERS", DEFAULT_MAX_WORKERS, min_value=1),
+            poll_interval=_env_float("GEMINI_BUS_POLL_INTERVAL", DEFAULT_POLL_INTERVAL, min_value=0.05),
+            max_workers=_env_int("GEMINI_BUS_MAX_WORKERS", DEFAULT_MAX_WORKERS, min_value=1),
             max_workspace_probes_per_tick=_env_int(
-                "AGY_MAX_WORKSPACE_PROBES_PER_TICK",
+                "GEMINI_BUS_MAX_WORKSPACE_PROBES_PER_TICK",
                 DEFAULT_MAX_WORKSPACE_PROBES_PER_TICK,
                 min_value=1,
             ),
-            task_timeout=_env_int("AGY_TASK_TIMEOUT", DEFAULT_TASK_TIMEOUT, min_value=1),
-            queue_ttl=_env_int("AGY_QUEUE_TTL", DEFAULT_QUEUE_TTL, min_value=1),
-            max_log_bytes=_env_int("AGY_MAX_LOG_BYTES", output.DEFAULT_MAX_LOG_BYTES, min_value=1024),
-            notify=_env_bool("AGY_NOTIFY", default=True),
-            notify_min_seconds=_env_float("AGY_NOTIFY_MIN_SECONDS", DEFAULT_NOTIFY_MIN_SECONDS, min_value=0.0),
-            allow_host_commands=_env_bool("AGY_ALLOW_HOST_COMMANDS", default=True),
-            allowed_roots=env.parse_allowed_roots(os.environ.get("AGY_ALLOWED_ROOTS")),
-            skip_shell_probe=_env_bool("AGY_SKIP_SHELL_PROBE", default=False),
-            heartbeat_interval=_env_float("AGY_HEARTBEAT_INTERVAL", DEFAULT_HEARTBEAT_INTERVAL, min_value=1.0),
-            retention_days=_env_int("AGY_RETENTION_DAYS", DEFAULT_RETENTION_DAYS, min_value=0),
-            retention_min=_env_int("AGY_RETENTION_MIN", DEFAULT_RETENTION_MIN, min_value=0),
+            task_timeout=_env_int("GEMINI_BUS_TASK_TIMEOUT", DEFAULT_TASK_TIMEOUT, min_value=1),
+            queue_ttl=_env_int("GEMINI_BUS_QUEUE_TTL", DEFAULT_QUEUE_TTL, min_value=1),
+            max_log_bytes=_env_int("GEMINI_BUS_MAX_LOG_BYTES", output.DEFAULT_MAX_LOG_BYTES, min_value=1024),
+            notify=_env_bool("GEMINI_BUS_NOTIFY", default=True),
+            notify_min_seconds=_env_float("GEMINI_BUS_NOTIFY_MIN_SECONDS", DEFAULT_NOTIFY_MIN_SECONDS, min_value=0.0),
+            allow_host_commands=_env_bool("GEMINI_BUS_ALLOW_HOST_COMMANDS", default=True),
+            allowed_roots=env.parse_allowed_roots(os.environ.get("GEMINI_BUS_ALLOWED_ROOTS")),
+            skip_shell_probe=_env_bool("GEMINI_BUS_SKIP_SHELL_PROBE", default=False),
+            heartbeat_interval=_env_float("GEMINI_BUS_HEARTBEAT_INTERVAL", DEFAULT_HEARTBEAT_INTERVAL, min_value=1.0),
+            retention_days=_env_int("GEMINI_BUS_RETENTION_DAYS", DEFAULT_RETENTION_DAYS, min_value=0),
+            retention_min=_env_int("GEMINI_BUS_RETENTION_MIN", DEFAULT_RETENTION_MIN, min_value=0),
         )
 
 
@@ -152,9 +152,9 @@ def acquire_worker_lock(bus_dir: str | Path | None = None) -> IO[str]:
     """Acquire an exclusive non-blocking flock on worker.lock or raise RuntimeError."""
     lock_path = db.get_worker_lock_path(bus_dir)
     try:
-        return acquire_exclusive_lock(lock_path, label="agy-bus worker")
+        return acquire_exclusive_lock(lock_path, label="gemini-bus worker")
     except RuntimeError as exc:
-        raise RuntimeError(f"Another agy-bus worker already holds lock {lock_path}") from exc
+        raise RuntimeError(f"Another gemini-bus worker already holds lock {lock_path}") from exc
 
 
 def release_worker_lock(fh: IO[str] | None) -> None:
@@ -763,7 +763,7 @@ class HostCommandWorker:
             and exec_elapsed >= self.config.notify_min_seconds
         ):
             send_notification(
-                title=f"agy-bus: {status}",
+                title=f"gemini-bus: {status}",
                 message=f"{task_id} ({Path(cwd).name}) exit={exit_code}",
             )
 
@@ -923,15 +923,15 @@ class HostCommandWorker:
 
         if kind != "shell":
             exit_code = -4
-            note = "Rejected legacy non-shell task: agy-bus v2.0 removed non-shell execution."
+            note = "Rejected legacy non-shell task: gemini-bus removed non-shell execution."
         elif not command.strip():
             exit_code = -4
             note = "Refusing task with missing or empty command."
         elif not self.config.allow_host_commands:
             exit_code = -3
             note = (
-                "Host shell commands are disabled on the Worker (AGY_ALLOW_HOST_COMMANDS=0). "
-                "Unset it or set AGY_ALLOW_HOST_COMMANDS=1 to allow execution."
+                "Host shell commands are disabled on the Worker (GEMINI_BUS_ALLOW_HOST_COMMANDS=0). "
+                "Unset it or set GEMINI_BUS_ALLOW_HOST_COMMANDS=1 to allow execution."
             )
         elif cwd_invalid:
             exit_code = -2
@@ -941,7 +941,7 @@ class HostCommandWorker:
             note = f"Working directory must be an absolute path: {cwd}"
         elif real_cwd is None or not env.is_cwd_allowed(real_cwd, self.config.allowed_roots):
             exit_code = -3
-            note = f"Working directory is outside AGY_ALLOWED_ROOTS: {cwd}"
+            note = f"Working directory is outside GEMINI_BUS_ALLOWED_ROOTS: {cwd}"
         elif not os.path.isdir(real_cwd):
             exit_code = -2
             note = f"Working directory does not exist: {cwd}"
@@ -957,8 +957,8 @@ class HostCommandWorker:
             with self._lock:
                 child_env = self._exec_env.copy()
             child_env.pop("SUBAGENT_ALLOW_NESTED", None)
-            child_env["AGY_BUS_IN_HOST_COMMAND"] = "1"
-            child_env["AGY_BUS_HOST_TASK_ID"] = task_id
+            child_env["GEMINI_BUS_IN_HOST_COMMAND"] = "1"
+            child_env["GEMINI_BUS_HOST_TASK_ID"] = task_id
             proc = subprocess.Popen(
                 shell_cmd,
                 cwd=real_cwd,
@@ -1371,7 +1371,7 @@ class HostCommandWorker:
 
             with ThreadPoolExecutor(
                 max_workers=self.config.max_workers,
-                thread_name_prefix="agy-bus-worker",
+                thread_name_prefix="gemini-bus-worker",
             ) as executor:
                 shutdown_deadline: float | None = None
                 shutdown_cancelled = False

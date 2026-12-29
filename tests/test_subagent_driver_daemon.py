@@ -313,7 +313,7 @@ def offline(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("SUBAGENT_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setenv("AGY_BUS_DIR", str(tmp_path / "bus"))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(tmp_path / "bus"))
     monkeypatch.setenv("SUBAGENT_POLL_INTERVAL", "0.015")
     monkeypatch.setenv("SUBAGENT_ATTENTION_POLL_FAST_SEC", "0.015")
     monkeypatch.setenv("SUBAGENT_ATTENTION_POLL_SLOW_SEC", "0.04")
@@ -437,9 +437,9 @@ def test_prompts_have_mount_markers_and_scoped_route(offline, builder):
         plain = builder(offline.repo, str(mount), tid, host_commands_ready=False)
         assert f".gemini-task/{tid}/brief.md" in plain and "result.md" in plain and "DONE" in plain
         assert any(str(mount) + suffix in plain for suffix in ("/", ")", "）"))
-        assert "agy-bus" not in plain and "run_host_command" not in plain
+        assert "gemini-bus" not in plain and "run_host_command" not in plain
         routed = builder(offline.repo, str(mount), tid, host_commands_ready=True)
-        assert routed.count("agy-bus") == 1
+        assert routed.count("gemini-bus") == 1
         assert routed.count(f'run_host_command(cwd="{offline.repo}")') == 1
 
 
@@ -900,7 +900,7 @@ def test_approval_progress_survives_stale_deadline_tick(offline, monkeypatch):
 
 
 def test_readonly_policy_scoped_approval_then_deny(offline, monkeypatch):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     offline.plan(card_seq=["Get Task Status", "Run Host Command"])
     tid = offline.enqueue(tool_approval_mode="allow_host_commands", host_commands=True)
@@ -1101,7 +1101,7 @@ def test_idle_continue_and_limits(offline, finish):
             wait_task(tid, status="failed", exit_code=16, continue_count=1, no_progress_continue_count=1)
     (event,) = offline.calls("continue-conv")
     assert event["status"] == "running" and "Continue completing" in event["prompt"]
-    assert "agy-bus" not in event["prompt"]
+    assert "gemini-bus" not in event["prompt"]
 
 
 @pytest.mark.parametrize("mode", ["maybe_sent", "closed"])
@@ -1410,12 +1410,12 @@ def test_sigterm_waits_for_inflight_dispatch_and_recovers_without_replay(offline
 @pytest.mark.parametrize("interrupt", ["stop", "cancel", "terminal"])
 def test_interrupt_between_ax_calls(offline, monkeypatch, stage, interrupt):
     daemon = SubagentDaemon(
-        SubagentDaemonConfig(approval_policy="allowlist", approval_allowlist=("agy-bus:custom_tool",))
+        SubagentDaemonConfig(approval_policy="allowlist", approval_allowlist=("gemini-bus:custom_tool",))
     )
     if stage == "inspect":
         offline.host_state()
         tid = offline.seed_running(host_commands=True, tool_approval_mode="allow_host_commands")
-        offline.plan(status="card", card="agy-bus:custom_tool", unselected=True, select_on_inspect=True)
+        offline.plan(status="card", card="gemini-bus:custom_tool", unselected=True, select_on_inspect=True)
         operation = "approve"
     else:
         tid = offline.enqueue(workspace_key=str(offline.repo))
@@ -1592,7 +1592,7 @@ def test_done_while_status_is_blocked_and_symlink_is_never_read(offline):
     ],
 )
 def test_done_waits_for_inflight_write_and_keeps_lease_through_stop(offline, monkeypatch, operation, plan, stop):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
     offline.plan(**plan)
@@ -1741,11 +1741,11 @@ def test_heartbeat_filters_programmatic_allowlist_and_preserves_prefixes(offline
     daemon = SubagentDaemon(
         SubagentDaemonConfig(
             approval_policy="allowlist",
-            approval_allowlist=(" local ", "agy-bus:custom_tool", "local", "glob*", "a?b", "[x]", "bad\0tool", "a\nb"),
+            approval_allowlist=(" local ", "gemini-bus:custom_tool", "local", "glob*", "a?b", "[x]", "bad\0tool", "a\nb"),
         )
     )
     daemon._heartbeat()
-    assert db.read_daemon_state()["tool_approval_allowlist"] == ["agy-bus:custom_tool", "local"]
+    assert db.read_daemon_state()["tool_approval_allowlist"] == ["gemini-bus:custom_tool", "local"]
 
 
 @pytest.mark.parametrize("kind", ["directory", "symlink", "fifo", "unremovable"])
@@ -1791,7 +1791,7 @@ def test_normalize_ax_check_accepts_success_codes(value):
 
 
 def test_state_ax_check_sentinel(offline, monkeypatch):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     monkeypatch.setenv("SUBAGENT_MAX_AUTO_APPROVALS_PER_RUN", "7")
     offline.plan(alias="initial-user")
     with offline.run(ax_check_interval_sec=60.0):
@@ -1837,7 +1837,7 @@ def test_state_ax_check_sentinel(offline, monkeypatch):
 
 
 def test_unselected_conv_inspect_attention_approves_and_denies(offline, monkeypatch):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     offline.plan(card_seq=["Get Task Status", "Run Host Command"], unselected=True)
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
@@ -1850,7 +1850,7 @@ def test_unselected_conv_inspect_attention_approves_and_denies(offline, monkeypa
 
 
 def test_unselected_limit_stops_inspection_after_denial(offline, monkeypatch):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     offline.plan(status="card", card="Get Task Status", unselected=True)
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
@@ -1866,13 +1866,13 @@ def test_unselected_limit_stops_inspection_after_denial(offline, monkeypatch):
 @pytest.mark.parametrize("unselected", [False, True])
 def test_app_only_filters_custom_host_prefix_before_normalizing(offline, monkeypatch, unselected):
     monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "allowlist")
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_ALLOWLIST", "agy-bus:custom_tool,local_tool")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_ALLOWLIST", "gemini-bus:custom_tool,local_tool")
     offline.host_state()
     offline.plan(status="card", card="Custom Tool", unselected=unselected)
     tid = offline.seed_running(host_commands=False, tool_approval_mode="allow_host_commands")
     with offline.run():
         wait_task(tid, app_state="awaiting_approval", auto_approvals_count=0)
-        assert db.read_daemon_state()["tool_approval_allowlist"] == ["agy-bus:custom_tool", "local_tool"]
+        assert db.read_daemon_state()["tool_approval_allowlist"] == ["gemini-bus:custom_tool", "local_tool"]
     inspected = [c for c in offline.calls("conv-status") if c["inspect_attention"]]
     assert bool(inspected) == unselected and all(c["tools"] == ["local_tool"] for c in inspected)
     (audit,) = db.list_approval_audit(tid)
@@ -1888,7 +1888,7 @@ def test_custom_tool_rechecks_host_prefix_at_click(offline, unselected, restrict
     tid = offline.seed_running(host_commands=restriction != "app_only", tool_approval_mode="allow_host_commands")
     daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="allowlist", approval_allowlist=("custom_tool",)))
     # A selected card may change from a bare tool between the passive scan and the scoped click.
-    offline.plan(status="card", card="Run agy-bus:custom_tool?", unselected=unselected)
+    offline.plan(status="card", card="Run gemini-bus:custom_tool?", unselected=unselected)
     code, reply = daemon._approve(db.get_subagent_task(tid), "" if unselected else "custom_tool")
     (call,) = offline.calls("conv-status")
     assert code == 0 and call["tools"] == ["custom_tool"] and call["inspect_attention"] is unselected
@@ -1899,7 +1899,7 @@ def test_custom_tool_rechecks_host_prefix_at_click(offline, unselected, restrict
     assert db.get_subagent_task(tid)["auto_approvals_count"] == int(not denied)
     (audit,) = db.list_approval_audit(tid)
     assert audit["decision"] == ("deny" if denied else "allow")
-    assert audit["raw_title"] == "agy-bus:custom_tool"
+    assert audit["raw_title"] == "gemini-bus:custom_tool"
     assert audit["reason"] == {
         "app_only": "tool_not_allowed",
         "offline": "host_worker_offline",
@@ -1914,7 +1914,7 @@ def test_host_prefixed_receipt_cannot_override_denial(offline, monkeypatch, capl
     offline.host_state()
     tid = offline.seed_running(host_commands=False, tool_approval_mode="allow_host_commands")
     daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="allowlist", approval_allowlist=("custom_tool",)))
-    payload = {"ok": True, "tool_allowed": "mcp__agy_bus__custom_tool", "tool_allowed_recorded": True}
+    payload = {"ok": True, "tool_allowed": "mcp__gemini_bus__custom_tool", "tool_allowed_recorded": True}
     monkeypatch.setattr(ax_client, "conv_status", lambda *a, **kw: (0, payload))
     _, reply = daemon._approve(db.get_subagent_task(tid), raw)
     assert not reply.get("tool_allowed_recorded")
@@ -1924,13 +1924,13 @@ def test_host_prefixed_receipt_cannot_override_denial(offline, monkeypatch, capl
     assert (audit["decision"], audit["reason"], audit["raw_title"]) == (
         "deny",
         "unexpected_click_host_prefixed",
-        "mcp__agy_bus__custom_tool",
+        "mcp__gemini_bus__custom_tool",
     )
     assert any("unvalidated tool_allowed" in rec.getMessage() for rec in caplog.records)
 
 
 def test_unselected_conv_passes_inspect_attention_kwarg_to_ax_client(offline, monkeypatch):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
     seen_kwargs = []
@@ -2124,7 +2124,7 @@ def test_two_lane_pending_host_non_git_overlap_and_degraded_bus_resilience(offli
 
 
 def test_failed_click_does_not_audit_allow_and_per_task_log_written(offline, monkeypatch):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
     offline.plan(status="card", card="Get Task Status", click_fails=True)
@@ -2146,7 +2146,7 @@ def test_failed_click_does_not_audit_allow_and_per_task_log_written(offline, mon
 
 @pytest.mark.parametrize("unselected", [False, True])
 def test_nonzero_click_failure_starts_attention_timer_and_deduplicates(offline, monkeypatch, unselected):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     offline.plan(status="card", card="Get Task Status", unselected=unselected, click_fails=True, click_fail_code=14)
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
@@ -2175,7 +2175,7 @@ def test_ambiguous_approval_audits_each_attempt_and_exhausts_cap(offline, raw, c
     offline.host_state()
     offline.plan(approval_failure=(code, fields))
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
-    daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="readonly_agy_bus", max_auto_approvals_per_run=2))
+    daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="readonly_gemini_bus", max_auto_approvals_per_run=2))
     task = db.get_subagent_task(tid)
     progress = task["last_progress_at"]
     for count in (1, 2):
@@ -2200,7 +2200,7 @@ def test_ambiguous_approval_audits_each_attempt_and_exhausts_cap(offline, raw, c
 def test_approval_ambiguity_does_not_double_charge_or_override_explicit_false(offline, monkeypatch, raw, receipt):
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
-    daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="readonly_agy_bus"))
+    daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="readonly_gemini_bus"))
     payload = {"error": "MAYBE_ALLOWED", "ambiguous": bool(receipt), "tool_allowed": receipt}
     monkeypatch.setattr(ax_client, "conv_status", lambda *a, **kw: (124, payload))
     daemon._approve(db.get_subagent_task(tid), raw)
@@ -2212,7 +2212,7 @@ def test_ambiguous_read_only_inspection_without_approve_tools_does_not_charge(of
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="allow_host_commands")
     daemon = SubagentDaemon(
-        SubagentDaemonConfig(approval_policy="allowlist", approval_allowlist=("agy-bus:custom_tool",))
+        SubagentDaemonConfig(approval_policy="allowlist", approval_allowlist=("gemini-bus:custom_tool",))
     )
 
     def inspect(conv_id, approve_tools, **kwargs):
@@ -2229,7 +2229,7 @@ def test_ambiguous_read_only_inspection_without_approve_tools_does_not_charge(of
 def test_invalid_tool_text_is_audited_and_exhausts_budget(offline, monkeypatch, caplog, allowed):
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
-    daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="readonly_agy_bus", max_auto_approvals_per_run=1))
+    daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="readonly_gemini_bus", max_auto_approvals_per_run=1))
     monkeypatch.setattr(ax_client, "conv_status", lambda *a, **kw: (0, {"ok": True, "tool_allowed": allowed}))
     _, reply = daemon._approve(db.get_subagent_task(tid), "Get Task Status")
     assert reply["unexpected_tool_allowed"] == "unexpected_click_invalid_tool"
@@ -2248,12 +2248,12 @@ def test_unexpected_inspection_click_preserves_receipt_before_next_card(offline,
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="allow_host_commands")
     daemon = SubagentDaemon(
-        SubagentDaemonConfig(approval_policy="allowlist", approval_allowlist=("local_tool", "agy-bus:custom_tool"))
+        SubagentDaemonConfig(approval_policy="allowlist", approval_allowlist=("local_tool", "gemini-bus:custom_tool"))
     )
 
     def inspect(conv_id, **kwargs):
         assert kwargs["inspect_attention"] and kwargs["approve_tools"] == ("local_tool",)
-        return 0, {"ok": True, "tool_allowed": "local_tool\x07", "pending_tool_confirmation": "agy-bus:custom_tool"}
+        return 0, {"ok": True, "tool_allowed": "local_tool\x07", "pending_tool_confirmation": "gemini-bus:custom_tool"}
 
     monkeypatch.setattr(ax_client, "conv_status", inspect)
     _, reply = daemon._approve(db.get_subagent_task(tid), "")
@@ -2272,7 +2272,7 @@ def test_unexpected_inspection_click_preserves_receipt_before_next_card(offline,
 )
 def test_invalid_approval_receipt_never_records_a_click(offline, monkeypatch, caplog, raw, code, ok, allowed, charged):
     caplog.set_level(logging.WARNING, logger=daemon_mod.__name__)
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
     task = db.get_subagent_task(tid)
@@ -2317,7 +2317,7 @@ def test_invalid_approval_receipt_never_records_a_click(offline, monkeypatch, ca
     ],
 )
 def test_approval_rechecks_card_and_display(offline, monkeypatch, code, fields, state, reasons, charged):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
     task = db.get_subagent_task(tid)
@@ -2332,7 +2332,7 @@ def test_approval_rechecks_card_and_display(offline, monkeypatch, code, fields, 
 
 @pytest.mark.parametrize("bad", [{"name": "List Tasks"}, ["List Tasks"], 42])
 def test_malformed_pending_tool_does_not_schedule_or_audit(offline, monkeypatch, bad):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
     task = db.get_subagent_task(tid)
@@ -2520,7 +2520,7 @@ def test_dispatch_fails_before_fence_on_task_directory_error(offline, monkeypatc
 
 
 def test_done_after_approval_audit_error_stops_conversation_before_release(offline, monkeypatch):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     atid = offline.seed_running(conv="slot-approve-exc", host_commands=True, tool_approval_mode="readonly_only")
     offline.plan(status="card", card="Get Task Status")
@@ -2654,7 +2654,7 @@ def test_stop_conv_failure_marks_pool_unhealthy_and_logs_stop_failed(offline, sc
 def test_selected_approve_cleared_card_does_not_audit_spurious_denial(
     offline, monkeypatch, fields, expected_state, expected_status
 ):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
     task = db.get_subagent_task(tid)
@@ -2673,7 +2673,7 @@ def test_approve_handles_host_scoped_custom_entries(offline, monkeypatch, caplog
     caplog.set_level(logging.WARNING, logger=daemon_mod.__name__)
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="allow_host_commands")
-    raw_allowlist = ("agy-bus:custom_tool",)
+    raw_allowlist = ("gemini-bus:custom_tool",)
     daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="allowlist", approval_allowlist=raw_allowlist))
     seen_kwargs: list[dict] = []
 
@@ -2717,7 +2717,7 @@ def test_approve_handles_host_scoped_custom_entries(offline, monkeypatch, caplog
     # 2. Unselected host-prefixed card is inspected first, verified raw, then clicked with require_host_prefixed=True.
     calls_before = len(offline.calls("conv-status"))
     seen_kwargs.clear()
-    offline.plan(status="card", card="Run agy-bus:custom_tool?", unselected=True, select_on_inspect=True)
+    offline.plan(status="card", card="Run gemini-bus:custom_tool?", unselected=True, select_on_inspect=True)
     _, reply2 = daemon._approve(db.get_subagent_task(tid), "")
     assert reply2.get("tool_allowed_recorded") is True
     recent = offline.calls("conv-status")[calls_before:]
@@ -2730,7 +2730,7 @@ def test_approve_handles_host_scoped_custom_entries(offline, monkeypatch, caplog
 
     # 2b. TOCTOU swap to bare card is blocked by --require-host-prefixed before any click happens.
     offline.plan(status="card", card="Run Custom Tool?")
-    _, reply2b = daemon._approve(db.get_subagent_task(tid), "agy-bus:custom_tool")
+    _, reply2b = daemon._approve(db.get_subagent_task(tid), "gemini-bus:custom_tool")
     assert reply2b.get("denied") is True and not reply2b.get("tool_allowed_recorded")
     assert offline.calls("conv-status")[-1]["require_host_prefixed"] is True
     assert db.get_subagent_task(tid)["auto_approvals_count"] == 1
@@ -2742,7 +2742,7 @@ def test_approve_handles_host_scoped_custom_entries(offline, monkeypatch, caplog
         "conv_status",
         lambda *a, **kw: (0, {"ok": True, "tool_allowed": "Custom Tool", "in_progress": True}),
     )
-    _, reply3 = daemon._approve(db.get_subagent_task(tid), "agy-bus:custom_tool")
+    _, reply3 = daemon._approve(db.get_subagent_task(tid), "gemini-bus:custom_tool")
     assert not reply3.get("tool_allowed_recorded")
     assert reply3.get("unexpected_tool_allowed") == "unexpected_click_tool_not_allowed"
     assert db.get_subagent_task(tid)["auto_approvals_count"] == 2
@@ -2994,7 +2994,7 @@ def test_post_click_snapshot_error_charges_approval_cap(offline, unselected):
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
     offline.plan(status="card", card="Get Task Status", unselected=unselected, post_click_error=True)
     expected_state = "needs_attention" if unselected else "awaiting_approval"
-    with offline.run(approval_policy="readonly_agy_bus", max_auto_approvals_per_run=1):
+    with offline.run(approval_policy="readonly_gemini_bus", max_auto_approvals_per_run=1):
         wait_task(tid, app_state=expected_state, auto_approvals_count=1)
         wait_until(lambda: len(offline.calls("conv-status")) >= 8)
     assert len([call for call in offline.calls("conv-status") if call["tools"]]) == 1
@@ -3015,7 +3015,7 @@ def test_post_click_snapshot_error_charges_approval_cap(offline, unselected):
 def test_receipt_survives_inconsistent_post_click_snapshot(offline, monkeypatch, ok, code):
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
-    daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="readonly_agy_bus"))
+    daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="readonly_gemini_bus"))
     payload = {"ok": ok, "tool_allowed": "Get Task Status", "error": "post-click snapshot failed"}
     monkeypatch.setattr(ax_client, "conv_status", lambda *args, **kw: (code, payload))
     _, reply = daemon._approve(db.get_subagent_task(tid), "Get Task Status")
@@ -3051,7 +3051,7 @@ def test_denial_suppression_and_timeout(offline, monkeypatch, unselected, shell,
         submit(self, task, watch, operation, arg)
 
     monkeypatch.setattr(SubagentDaemon, "_submit", count)
-    with offline.run(approval_policy="deny" if deny_all else "readonly_agy_bus", needs_attention_fail_sec=0.25):
+    with offline.run(approval_policy="deny" if deny_all else "readonly_gemini_bus", needs_attention_fail_sec=0.25):
         task = wait_task(tid, app_state="awaiting_approval")
         wait_task(tid, status="failed", exit_code=17, needs_attention_since=task["needs_attention_since"])
     calls = offline.calls("conv-status")
@@ -3067,7 +3067,7 @@ def test_denial_suppression_and_timeout(offline, monkeypatch, unselected, shell,
 def test_transient_denial_cools_down_then_allows_reinspection(offline, reason, selected):
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
     task = db.get_subagent_task(tid)
-    daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="readonly_agy_bus"))
+    daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="readonly_gemini_bus"))
     watch = _Watch(0, 0)
     pending = {"pending_tool_confirmation": "Get Task Status", "needs_attention": True}
     passive = pending if selected else {"is_selected": False, "sidebar_needs_attention": True}
@@ -3508,7 +3508,7 @@ def test_zero_approval_cap_skips_unselected_inspect_but_audits_selected(offline)
     # Unselected with cap=0: zero inspect_attention focus switches.
     t_un = offline.seed_running(conv="c-cap0-un", host_commands=True, tool_approval_mode="readonly_only")
     offline.plan(status="card", card="Get Task Status", unselected=True)
-    with offline.run(approval_policy="readonly_agy_bus", max_auto_approvals_per_run=0):
+    with offline.run(approval_policy="readonly_gemini_bus", max_auto_approvals_per_run=0):
         wait_task(t_un, app_state="needs_attention")
         wait_until(lambda: len(offline.calls("conv-status")) >= 4)
     assert not [c for c in offline.calls("conv-status") if c["inspect_attention"]]
@@ -3517,7 +3517,7 @@ def test_zero_approval_cap_skips_unselected_inspect_but_audits_selected(offline)
     # Selected with cap=0: still audits approval_limit_reached.
     t_sel = offline.seed_running(offline.other, conv="c-cap0-sel", host_commands=True, tool_approval_mode="readonly_only")
     offline.plan(status="card", card="Get Task Status", unselected=False)
-    daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="readonly_agy_bus", max_auto_approvals_per_run=0))
+    daemon = SubagentDaemon(SubagentDaemonConfig(approval_policy="readonly_gemini_bus", max_auto_approvals_per_run=0))
     watch = _Watch(0, 0)
     daemon._status(
         db.get_subagent_task(t_sel),
@@ -3726,7 +3726,7 @@ def test_driver_rejects_foreign_owned_handoff_files(offline, monkeypatch):
 
 
 def test_selected_approve_unexpected_click_with_next_card_emits_single_audit(offline, monkeypatch):
-    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_agy_bus")
+    monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_POLICY", "readonly_gemini_bus")
     offline.host_state()
     tid = offline.seed_running(host_commands=True, tool_approval_mode="readonly_only")
     task = db.get_subagent_task(tid)

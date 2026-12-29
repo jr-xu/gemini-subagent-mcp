@@ -271,7 +271,7 @@ def health_payload(base):
         "host": {"allowed_roots": [base], "quarantined_workspaces": [{"workspace_key": base + "/unsafe"}]},
         "gemini_app": {"connected_folders": [base, "/outside", None]},
         "allowlist_intersection": {
-            "agy_allowed_roots": [base],
+            "gemini_bus_allowed_roots": [base],
             "effective_dispatch_roots": [base],
             "connected_only": [base + "/a"],
             "allowed_only": [base + "/b"],
@@ -284,7 +284,7 @@ def health_payload(base):
 
 
 def test_guest_paths_in_text_use_longest_literal_root_and_path_boundaries(tmp_path):
-    short = "/Volumes/My Shared Files/agy_lab"
+    short = "/Volumes/My Shared Files/work_lab"
     long = short + " (shared)"
     first = vm.VMMount("first", str(tmp_path / "lab"), short)
     second = vm.VMMount("second", str(tmp_path / "shared"), long)
@@ -424,14 +424,14 @@ def test_malformed_dispatch_cwd_fails_locally(cwd, table):
 
 
 def test_host_dispatch_policy_precedes_path_lookup(table, root):
-    env = {"AGY_BUS_IN_HOST_COMMAND": "1", "SUBAGENT_ALLOW_DISPATCH": "off"}
+    env = {"GEMINI_BUS_IN_HOST_COMMAND": "1", "SUBAGENT_ALLOW_DISPATCH": "off"}
     with pytest.raises(vm.BridgeToolError) as exc:
         vm.translate_tool_arguments("dispatch_subagent", {}, table, env_map=env)
     assert exc.value.error == "dispatch_disabled" and exc.value.message == "Dispatch is disabled on host bridge."
     del env["SUBAGENT_ALLOW_DISPATCH"]
     with pytest.raises(vm.BridgeToolError) as exc:
         vm.translate_tool_arguments("dispatch_subagent", {}, table, env_map=env)
-    assert exc.value.error == "recursion_blocked" and exc.value.extra == {"reason": "AGY_BUS_IN_HOST_COMMAND"}
+    assert exc.value.error == "recursion_blocked" and exc.value.extra == {"reason": "GEMINI_BUS_IN_HOST_COMMAND"}
     with pytest.raises(vm.BridgeToolError) as exc:
         vm.translate_tool_arguments("dispatch_subagent", {"cwd": str(root / ".gemini-task")}, table, env_map={})
     assert exc.value.extra == {"reason": ".gemini-task"}
@@ -699,7 +699,7 @@ sys.stdout.buffer.write({tool_result(2, dispatch)!r})
     [
         ({}, "dir_outside_vm_mounts"),
         ({"SUBAGENT_ALLOW_DISPATCH": "0"}, "dispatch_disabled"),
-        ({"AGY_BUS_IN_HOST_COMMAND": "1"}, "recursion_blocked"),
+        ({"GEMINI_BUS_IN_HOST_COMMAND": "1"}, "recursion_blocked"),
     ],
 )
 def test_proxy_rejected_dispatch_never_reaches_guest(config_file, root, env, error):
@@ -711,7 +711,7 @@ def test_proxy_rejected_dispatch_never_reaches_guest(config_file, root, env, err
     assert msg["jsonrpc"] == "2.0" and msg["id"] == 4 and msg["result"]["isError"] is True
     assert payload(lines[0])["error"] == error
     if error == "recursion_blocked":
-        assert payload(lines[0])["reason"] == "AGY_BUS_IN_HOST_COMMAND"
+        assert payload(lines[0])["reason"] == "GEMINI_BUS_IN_HOST_COMMAND"
 
 
 def test_proxy_crash_fails_only_outstanding_ids(config_file):

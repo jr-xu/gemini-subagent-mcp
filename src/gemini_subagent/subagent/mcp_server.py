@@ -204,10 +204,10 @@ def _check_approval_ceiling(approval: dict, request_mode: str, host_commands: bo
             "message": f"Requested tool_approval_mode={request_mode!r} exceeds daemon policy {d_policy!r} (max_approvals={d_cap}).",
             "daemon_policy": d_policy,
         }
-    if request_mode == "allow_host_commands" and d_policy == "readonly_agy_bus":
+    if request_mode == "allow_host_commands" and d_policy == "readonly_gemini_bus":
         return {
             "error": "approval_policy_exceeded",
-            "message": "Requested tool_approval_mode='allow_host_commands' exceeds daemon policy 'readonly_agy_bus'.",
+            "message": "Requested tool_approval_mode='allow_host_commands' exceeds daemon policy 'readonly_gemini_bus'.",
             "daemon_policy": d_policy,
         }
     effective_tools, _ = policy.compute_effective_approval_tools(
@@ -222,7 +222,7 @@ def _check_approval_ceiling(approval: dict, request_mode: str, host_commands: bo
     if (
         request_mode == "allow_host_commands"
         and d_policy == "allowlist"
-        and effective_tools <= policy.READONLY_AGY_BUS_TOOLS
+        and effective_tools <= policy.READONLY_GEMINI_BUS_TOOLS
     ):
         return {
             "error": "approval_policy_exceeded",

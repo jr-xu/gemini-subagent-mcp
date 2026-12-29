@@ -158,7 +158,7 @@ class BoundedLogWriter:
             safe_cmd = _sanitize_header_value(command, limit=HEADER_COMMAND_PREVIEW_CHARS)
             header = "\n".join(
                 [
-                    f"=== agy-bus task: {safe_tid} ===",
+                    f"=== gemini-bus task: {safe_tid} ===",
                     f"started_at: {db.utc_now_iso()}",
                     f"cwd: {safe_cwd}",
                     f"workspace_key: {safe_ws}",
@@ -569,7 +569,7 @@ class BoundedLogWriter:
 
 
 def _bounds(fh: BinaryIO, task_id: str, size: int, live: bool) -> tuple[int, int, bool]:
-    if fh.readline(256) != f"=== agy-bus task: {task_id} ===\n".encode():
+    if fh.readline(256) != f"=== gemini-bus task: {task_id} ===\n".encode():
         raise ValueError
     for _ in range(6):
         if fh.readline(SCAN_BYTES) == b"--- STREAM OUTPUT ---\n":

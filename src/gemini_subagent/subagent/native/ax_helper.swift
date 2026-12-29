@@ -2515,7 +2515,7 @@ private let toolWhitespace = CharacterSet.whitespacesAndNewlines
     .subtracting(CharacterSet(charactersIn: "\u{200B}"))
 private let toolNameTrim = toolWhitespace.union(CharacterSet(charactersIn: "\"'“”‘’「」『』`"))
 private let toolNameTrailingTrim = toolNameTrim.union(CharacterSet(charactersIn: "?？"))
-private let hostToolPrefix = #"^(?:agy[-_ ]bus\s*[:/]|mcp__agy[-_]bus__)"#
+private let hostToolPrefix = #"^(?:gemini[-_ ]bus\s*[:/]|mcp__gemini[-_]bus__)"#
 
 private func trimScalars(_ raw: String, leading: CharacterSet, trailing: CharacterSet) -> String {
     var stripped = raw
@@ -2537,7 +2537,7 @@ func isHostPrefixedToolName(_ raw: String) -> Bool {
 func canonicalizeToolName(_ raw: String) -> String {
     guard !hasControlChars(raw) else { return "" }
     let stripped = trimScalars(raw, leading: toolNameTrim, trailing: toolNameTrailingTrim)
-    // Match policy.py strictly: ONLY strip agy-bus prefixes, NEVER third-party mcp__<other>__ prefixes.
+    // Match policy.py strictly: ONLY strip gemini-bus prefixes, NEVER third-party mcp__<other>__ prefixes.
     let unprefixed = asciiLowercased(stripped)
         .replacingOccurrences(of: hostToolPrefix, with: "", options: .regularExpression)
     let name = trimScalars(unprefixed, leading: toolNameTrim, trailing: toolNameTrim)

@@ -1,4 +1,4 @@
-"""SQLite WAL state layer, private permissions, idempotent queueing, and workspace mutex for agy-bus."""
+"""SQLite WAL state layer, private permissions, idempotent queueing, and workspace mutex for gemini-bus."""
 
 from __future__ import annotations
 
@@ -90,7 +90,7 @@ _SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 _INITIALIZED_DB_PATHS: dict[Path, tuple[int, int, int, int]] = {}
 _DB_BUSY_TIMEOUT_MS: ContextVar[int | None] = ContextVar("host_db_busy_timeout_ms", default=None)
 
-DEFAULT_BUS_DIR = Path("~/.local/state/agy-bus")
+DEFAULT_BUS_DIR = Path("~/.local/state/gemini-bus")
 
 
 @contextmanager
@@ -158,10 +158,10 @@ def _normalize_bus_dir(raw: str) -> Path:
 
 
 def get_bus_dir(bus_dir: str | Path | None = None) -> Path:
-    """Resolve the agy-bus data directory from argument or AGY_BUS_DIR env var."""
+    """Resolve the gemini-bus data directory from argument or GEMINI_BUS_DIR env var."""
     if bus_dir is not None:
         return _normalize_bus_dir(str(bus_dir))
-    env_dir = os.environ.get("AGY_BUS_DIR")
+    env_dir = os.environ.get("GEMINI_BUS_DIR")
     if env_dir and env_dir.strip():
         return _normalize_bus_dir(env_dir)
     return DEFAULT_BUS_DIR.expanduser()
@@ -526,7 +526,7 @@ def _existing_db_transaction(
 
 
 _TASK_V3_NOT_NULL_DEFAULTS: dict[str, str] = {
-    "kind": "'agy'",
+    "kind": "'legacy'",
     "prompt": "''",
     "cwd": "''",
     "status": "'failed'",
@@ -567,7 +567,7 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     if existing and version < 2:
         # Commands with no recorded kind must never acquire the new shell default.
         if "kind" not in existing:
-            conn.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'agy'")
+            conn.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'legacy'")
             existing.add("kind")
         if "queue_expires_at" not in existing:
             conn.execute("ALTER TABLE tasks ADD COLUMN queue_expires_at TEXT")
@@ -909,7 +909,7 @@ def reset_pending_workspace_keys(bus_dir: str | Path | None = None) -> int:
 def reject_legacy_tasks(bus_dir: str | Path | None = None) -> int:
     """Fail any pending non-shell legacy tasks so they are never executed via bash."""
     now = utc_now_iso()
-    msg = "Rejected legacy non-shell task: agy-bus v2.0 removed non-shell execution."
+    msg = "Rejected legacy non-shell task: gemini-bus removed non-shell execution."
     with _db_conn(bus_dir) as conn:
         if conn.execute(
             "SELECT 1 FROM tasks WHERE status = 'pending' AND COALESCE(kind, '') != 'shell' LIMIT 1;"

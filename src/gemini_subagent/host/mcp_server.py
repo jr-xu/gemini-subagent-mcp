@@ -1,4 +1,4 @@
-"""Stdio MCP bridge for agy-bus · Host Command MCP.
+"""Stdio MCP bridge for gemini-bus · Host Command MCP.
 
 Pure SQLite + read-only log/state access; never spawns subprocesses.
 """
@@ -35,7 +35,7 @@ from gemini_subagent.mcp_common import (
 )
 
 SERVER_INSTRUCTIONS = """\
-Host macOS shell command runner (agy-bus v2.1.0).
+Host macOS shell command runner (gemini-bus v2.1.0).
 - Use run_host_command for host tests, builds, linters, package managers, gh CLI, and host scripts.
 - Keep native file tools for reading/editing files and official MCPs for what they cover.
 - When output is truncated or fails, call read_task_output with next_read instead of re-running.
@@ -50,7 +50,7 @@ _T = TypeVar("_T")
 
 
 def _mcp_db_busy_timeout_ms(remaining_seconds: float | None = None) -> int:
-    base_ms = clamp_env_int("AGY_MCP_DB_BUSY_TIMEOUT_MS", DEFAULT_MCP_DB_BUSY_TIMEOUT_MS, 100, 5000)
+    base_ms = clamp_env_int("GEMINI_BUS_MCP_DB_BUSY_TIMEOUT_MS", DEFAULT_MCP_DB_BUSY_TIMEOUT_MS, 100, 5000)
     if remaining_seconds is not None:
         return max(100, min(base_ms, int(max(0.1, remaining_seconds) * 1000)))
     return base_ms
@@ -75,16 +75,16 @@ async def _run_db(
 def _max_wait_seconds() -> int:
     # Gemini Desktop v1.159 enforces a hard 20s Local MCP tool call timeout;
     # default cap 17s leaves safe headroom for enqueue/stdio overhead.
-    return clamp_env_int("AGY_MAX_WAIT_SECONDS", 17, 15, 120)
+    return clamp_env_int("GEMINI_BUS_MAX_WAIT_SECONDS", 17, 15, 120)
 
 
 def _default_wait_seconds() -> int:
-    return clamp_env_int("AGY_DEFAULT_WAIT_SECONDS", 15, 0, _max_wait_seconds())
+    return clamp_env_int("GEMINI_BUS_DEFAULT_WAIT_SECONDS", 15, 0, _max_wait_seconds())
 
 
 def _explicit_queue_ttl() -> int | None:
-    """Return explicit bridge-side AGY_QUEUE_TTL override, or None to defer to Worker config."""
-    raw = os.environ.get("AGY_QUEUE_TTL")
+    """Return explicit bridge-side GEMINI_BUS_QUEUE_TTL override, or None to defer to Worker config."""
+    raw = os.environ.get("GEMINI_BUS_QUEUE_TTL")
     if raw is None or not raw.strip():
         return None
     try:
@@ -95,7 +95,7 @@ def _explicit_queue_ttl() -> int | None:
 
 def _configure_logging(*, attach_file: bool = False) -> None:
     configure_mcp_logging(
-        tag="agy-bus-mcp",
+        tag="gemini-bus-mcp",
         logger_name=__name__,
         get_logs_dir=db.get_logs_dir,
         filename="mcp_server.log",
@@ -104,7 +104,7 @@ def _configure_logging(*, attach_file: bool = False) -> None:
 
 
 logger = logging.getLogger(__name__)
-mcp = FastMCP("agy-bus", instructions=SERVER_INSTRUCTIONS)
+mcp = FastMCP("gemini-bus", instructions=SERVER_INSTRUCTIONS)
 mcp._mcp_server.version = __version__
 _compute_worker_liveness = compute_service_liveness
 
@@ -656,16 +656,16 @@ async def get_host_info(
 def main() -> None:
     """Entry point for stdio MCP server."""
     _configure_logging(attach_file=True)
-    logger.info("Starting agy-bus-mcp v%s (pid=%s, bus_dir=%s)", __version__, os.getpid(), db.get_bus_dir())
+    logger.info("Starting gemini-bus-mcp v%s (pid=%s, bus_dir=%s)", __version__, os.getpid(), db.get_bus_dir())
     try:
         # A read-only MCP session must not upgrade a live legacy worker's database.
         # The first queue write initializes or migrates it transactionally.
         mcp.run(transport="stdio")
     except Exception:
-        logger.exception("Fatal error in agy-bus-mcp")
+        logger.exception("Fatal error in gemini-bus-mcp")
         raise
     finally:
-        logger.info("agy-bus-mcp exiting")
+        logger.info("gemini-bus-mcp exiting")
 
 
 if __name__ == "__main__":

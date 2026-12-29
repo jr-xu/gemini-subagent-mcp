@@ -23,12 +23,12 @@ from gemini_subagent.mcp_common import (
     relative_to_parent,
 )
 
-READONLY_AGY_BUS_TOOLS = frozenset({"get_task_status", "read_task_output", "list_tasks", "get_host_info"})
-MUTATING_AGY_BUS_TOOLS = frozenset({"cancel_task", "run_host_command"})
-AGY_BUS_HOST_TOOLS = READONLY_AGY_BUS_TOOLS | MUTATING_AGY_BUS_TOOLS
-VALID_APPROVAL_POLICIES = ("deny", "readonly_agy_bus", "allowlist")
+READONLY_GEMINI_BUS_TOOLS = frozenset({"get_task_status", "read_task_output", "list_tasks", "get_host_info"})
+MUTATING_GEMINI_BUS_TOOLS = frozenset({"cancel_task", "run_host_command"})
+GEMINI_BUS_HOST_TOOLS = READONLY_GEMINI_BUS_TOOLS | MUTATING_GEMINI_BUS_TOOLS
+VALID_APPROVAL_POLICIES = ("deny", "readonly_gemini_bus", "allowlist")
 REQUEST_MODES = ("deny", "readonly_only", "allow_host_commands")
-_SERVER_PREFIX = re.compile(r"^(?:mcp__agy[-_]bus__|agy[-_ ]bus\s*[:/])")
+_SERVER_PREFIX = re.compile(r"^(?:mcp__gemini[-_]bus__|gemini[-_ ]bus\s*[:/])")
 _LEADING_TRIM = re.compile(r"^[\s\"'‘’“”「」『』`]+")
 _LEADING_TRIM_Q = re.compile(r"^[\s\"'‘’“”「」『』`?？]+")
 _TRAILING_TRIM = re.compile(r"[\s\"'‘’“”「」『』`?？]+$")
@@ -120,8 +120,8 @@ def resolve_daemon_security_state(
     live = daemon if daemon_alive and daemon is not None else {}
     policy = live.get("tool_approval_policy", env_cfg["policy"])
     cap = live.get("max_auto_approvals_per_run", env_cfg["max_approvals"])
-    if policy == "readonly_agy_bus":
-        allowlist = READONLY_AGY_BUS_TOOLS
+    if policy == "readonly_gemini_bus":
+        allowlist = READONLY_GEMINI_BUS_TOOLS
         raw_allowlist = tuple(sorted(allowlist))
     elif policy == "allowlist":
         if "tool_approval_policy" in live:
@@ -149,18 +149,18 @@ def compute_effective_approval_tools(
 ) -> tuple[frozenset[str], str]:
     if request_mode not in ("readonly_only", "allow_host_commands"):
         return frozenset(), "deny"
-    if daemon_policy == "readonly_agy_bus":
+    if daemon_policy == "readonly_gemini_bus":
         if not host_commands:
             return frozenset(), "deny"
-        return READONLY_AGY_BUS_TOOLS, daemon_policy
+        return READONLY_GEMINI_BUS_TOOLS, daemon_policy
     if daemon_policy == "allowlist":
         tools, _ = parse_tool_allowlist(
             name for name in daemon_allowlist if host_commands or not is_host_prefixed_tool(name)
         )
         if not host_commands:
-            tools -= AGY_BUS_HOST_TOOLS
+            tools -= GEMINI_BUS_HOST_TOOLS
         if request_mode == "readonly_only":
-            tools &= READONLY_AGY_BUS_TOOLS
+            tools &= READONLY_GEMINI_BUS_TOOLS
         return tools, "allowlist" if tools else "deny"
     return frozenset(), "deny"
 
@@ -189,11 +189,11 @@ def evaluate_tool_approval(
     except ValueError:
         name = ""
     host_scoped_only = bool(name) and name in tools and name not in non_host_tools
-    host_tool = name in AGY_BUS_HOST_TOOLS or is_host_prefixed_tool(raw_tool_name) or host_scoped_only
+    host_tool = name in GEMINI_BUS_HOST_TOOLS or is_host_prefixed_tool(raw_tool_name) or host_scoped_only
     if (
         name not in tools
         or (host_tool and not host_commands)
-        or (host_scoped_only and name not in AGY_BUS_HOST_TOOLS and not is_host_prefixed_tool(raw_tool_name))
+        or (host_scoped_only and name not in GEMINI_BUS_HOST_TOOLS and not is_host_prefixed_tool(raw_tool_name))
     ):
         reason = "tool_not_allowed"
     elif not 0 <= approvals_so_far < max_approvals:
@@ -292,7 +292,7 @@ def evaluate_dual_allowlist(
     elif state.get("allow_host_commands", True) is not True:
         error, message = "host_commands_disabled", "Host commands are disabled by the worker."
     elif not valid_roots or (not roots and allow_unrestricted_roots is not True):
-        error, message = "allowed_roots_unconfigured", "Configure valid AGY_ALLOWED_ROOTS on the host worker."
+        error, message = "allowed_roots_unconfigured", "Configure valid GEMINI_BUS_ALLOWED_ROOTS on the host worker."
     elif roots and not matched:
         error, message = "dir_outside_allowed_roots", "cwd is outside the host worker's allowed roots."
     elif keys is None:
@@ -349,8 +349,8 @@ def check_recursion_guard(
     env = os.environ if env_map is None else env_map
     if env.get("SUBAGENT_ALLOW_NESTED") == "1":
         return False, None
-    if env.get("AGY_BUS_IN_HOST_COMMAND") == "1":
-        return True, "AGY_BUS_IN_HOST_COMMAND"
+    if env.get("GEMINI_BUS_IN_HOST_COMMAND") == "1":
+        return True, "GEMINI_BUS_IN_HOST_COMMAND"
     if "com.google.GeminiMacOS" in env.get("APP_SANDBOX_CONTAINER_ID", ""):
         return True, "Gemini.app sandbox"
     paths_to_check: list[Path] = []

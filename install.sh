@@ -70,11 +70,8 @@ fi
 for tool in "${req_tools[@]}"; do
     command -v "$tool" >/dev/null || die "Missing $tool"
 done
-if [[ "$ROLE" == all && -e "$HOME/.local/state/agy-bus/bus.db" ]]; then
-    echo 'WARNING: existing bus.db. Avoid competing with com.local.agy-bus.worker. Use --role subagent if already running.' >&2
-fi
 # Only synchronize a dedicated tree. Never copy a checkout into itself.
-case "$DIR/" in */../*|*/./*|*/[aA][gG][yY]-[bB][uU][sS]/*) die 'Unsafe destination' ;; esac
+case "$DIR/" in */../*|*/./*|*/[gG][eE][mM][iI][nN][iI]-[bB][uU][sS]/*) die 'Unsafe destination' ;; esac
 [[ -n "$DIR" && "$DIR" != "$HOME" && ! "$DIR" -ef "$HOME" && "$DIR" != "$SRC" && "$DIR" != "$SRC/src/"* && "$DIR" != "$SRC/tests/"* && "$DIR" != "$SRC/skills/"* && ! -L "$DIR" ]] || die 'Unsafe destination'
 marker="$DIR/.gemini-subagent-install"
 validate_install_dir install "$SRC"

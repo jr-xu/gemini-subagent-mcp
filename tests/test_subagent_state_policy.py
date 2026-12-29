@@ -709,14 +709,14 @@ def test_approval_audit_and_retention_protect_live_and_recent_tasks(tmp_path):
     "name",
     [
         "Run Host Command",
-        "agy-bus: run_host_command",
+        "gemini-bus: run_host_command",
         "run_host_command",
-        " AGY-BUS/Run--Host Command? ",
-        "agy bus: Run Host Command",
-        '"mcp__agy-bus__Run Host Command"？',
-        "‘agy-bus: 'Run Host Command'?’",
-        "「agy-bus: 『Run Host Command』?」",
-        "『mcp__agy_bus__run-host-command』？",
+        " GEMINI-BUS/Run--Host Command? ",
+        "gemini bus: Run Host Command",
+        '"mcp__gemini-bus__Run Host Command"？',
+        "‘gemini-bus: 'Run Host Command'?’",
+        "「gemini-bus: 『Run Host Command』?」",
+        "『mcp__gemini_bus__run-host-command』？",
     ],
 )
 def test_canonical_tool_name(name):
@@ -735,14 +735,14 @@ def test_dispatch_switch_and_fail_closed_config():
     }
     env = {
         "SUBAGENT_TOOL_APPROVAL_POLICY": "allowlist",
-        "SUBAGENT_TOOL_APPROVAL_ALLOWLIST": ", *, run_*, get_??, [x], Run Host Command, agy-bus/list-tasks, ''",
+        "SUBAGENT_TOOL_APPROVAL_ALLOWLIST": ", *, run_*, get_??, [x], Run Host Command, gemini-bus/list-tasks, ''",
         "SUBAGENT_MAX_AUTO_APPROVALS_PER_RUN": "4",
     }
     config = policy.get_approval_policy_config(env)
     assert config == {
         "policy": "allowlist",
         "allowlist": {"run_host_command", "list_tasks"},
-        "raw_allowlist": ("Run Host Command", "agy-bus/list-tasks"),
+        "raw_allowlist": ("Run Host Command", "gemini-bus/list-tasks"),
         "max_approvals": 4,
     }
     env["SUBAGENT_TOOL_APPROVAL_POLICY"] = "allow_all"
@@ -750,19 +750,19 @@ def test_dispatch_switch_and_fail_closed_config():
     for invalid in ("-1", "n/a", "0"):
         env["SUBAGENT_MAX_AUTO_APPROVALS_PER_RUN"] = invalid
         assert policy.get_approval_policy_config(env)["max_approvals"] == 0
-    for invalid in ("", "  ", '""', "agy-bus: ？"):
+    for invalid in ("", "  ", '""', "gemini-bus: ？"):
         with pytest.raises(ValueError):
             policy.canonicalize_tool_name(invalid)
 
 
-@pytest.mark.parametrize("name", ["agy-bus:Custom Tool", "「AGY_BUS/Custom Tool」", "mcp__agy_bus__custom-tool"])
+@pytest.mark.parametrize("name", ["gemini-bus:Custom Tool", "「GEMINI_BUS/Custom Tool」", "mcp__gemini_bus__custom-tool"])
 def test_host_prefix_filtered_before_normalization(name):
     assert policy.is_host_prefixed_tool(f"\u3000{name}？")
     assert not policy.is_host_prefixed_tool("mcp__other__custom_tool")
     cfg = policy.get_approval_policy_config(
         {
             "SUBAGENT_TOOL_APPROVAL_POLICY": "allowlist",
-            "SUBAGENT_TOOL_APPROVAL_ALLOWLIST": f" {name}, agy-bus:*, agy-bus:, list_tasks ",
+            "SUBAGENT_TOOL_APPROVAL_ALLOWLIST": f" {name}, gemini-bus:*, gemini-bus:, list_tasks ",
         }
     )
     assert cfg["raw_allowlist"] == (name, "list_tasks")
@@ -792,14 +792,14 @@ EXPLICIT = frozenset({"list_tasks", "run_host_command", "other"})
 def test_daemon_security_state_environment_fallback(daemon, alive):
     env = {
         "SUBAGENT_TOOL_APPROVAL_POLICY": "allowlist",
-        "SUBAGENT_TOOL_APPROVAL_ALLOWLIST": "agy-bus:Run Host Command,*,bad\0name,Local Tool",
+        "SUBAGENT_TOOL_APPROVAL_ALLOWLIST": "gemini-bus:Run Host Command,*,bad\0name,Local Tool",
         "SUBAGENT_MAX_AUTO_APPROVALS_PER_RUN": "7",
     }
     assert policy.resolve_daemon_security_state(daemon, daemon_alive=alive, env_map=env) == {
         "allow_dispatch": True,
         "policy": "allowlist",
         "allowlist": frozenset({"run_host_command", "local_tool"}),
-        "raw_allowlist": ("agy-bus:Run Host Command", "Local Tool"),
+        "raw_allowlist": ("gemini-bus:Run Host Command", "Local Tool"),
         "max_approvals": 7,
     }
 
@@ -819,7 +819,7 @@ def test_daemon_dispatch_requires_both_switches(flag, allowed):
     "raw,expected,tools",
     [
         ("deny", "deny", frozenset()),
-        ("readonly_agy_bus", "readonly_agy_bus", READONLY),
+        ("readonly_gemini_bus", "readonly_gemini_bus", READONLY),
         ("allow_all", "deny", frozenset()),
         (None, "deny", frozenset()),
         (["allowlist"], "deny", frozenset()),
@@ -839,7 +839,7 @@ def test_daemon_security_state_clips_allowlist_to_policy(raw, expected, tools):
     assert isinstance(state["allowlist"], frozenset)
 
 
-@pytest.mark.parametrize("name,tools", [("deny", frozenset()), ("readonly_agy_bus", READONLY)])
+@pytest.mark.parametrize("name,tools", [("deny", frozenset()), ("readonly_gemini_bus", READONLY)])
 def test_offline_policy_clips_tools_without_changing_environment_config(name, tools):
     env = {"SUBAGENT_TOOL_APPROVAL_POLICY": name, "SUBAGENT_TOOL_APPROVAL_ALLOWLIST": "run_host_command"}
     assert policy.get_approval_policy_config(env)["raw_allowlist"] == ("run_host_command",)
@@ -855,14 +855,14 @@ def test_daemon_allowlist_preserves_prefix_and_filters_invalid_entries():
         state = policy.resolve_daemon_security_state({**daemon, **invalid}, daemon_alive=True, env_map=env)
         assert state["allowlist"] == frozenset() and state["raw_allowlist"] == ()
     daemon["tool_approval_allowlist"] = [
-        " agy-bus:Run Host Command ", "Local Tool", "get_*", "bad?", "[abc]", "a\nb", "x\x7fy", None,
+        " gemini-bus:Run Host Command ", "Local Tool", "get_*", "bad?", "[abc]", "a\nb", "x\x7fy", None,
     ]
     state = policy.resolve_daemon_security_state(daemon, daemon_alive=True, env_map=env)
     assert state == {
         "allow_dispatch": True,
         "policy": "allowlist",
         "allowlist": frozenset({"run_host_command", "local_tool"}),
-        "raw_allowlist": ("agy-bus:Run Host Command", "Local Tool"),
+        "raw_allowlist": ("gemini-bus:Run Host Command", "Local Tool"),
         "max_approvals": 3,
     }
     assert isinstance(state["allowlist"], frozenset)
@@ -881,16 +881,16 @@ def test_daemon_approval_cap_is_independent_of_policy_field(cap, expected):
     assert state["max_approvals"] == expected
 
 
-@pytest.mark.parametrize("ceiling", ["deny", "readonly_agy_bus", "allowlist", "unknown"])
+@pytest.mark.parametrize("ceiling", ["deny", "readonly_gemini_bus", "allowlist", "unknown"])
 @pytest.mark.parametrize("request_mode", ["deny", "readonly_only", "allow_host_commands", "unknown"])
 def test_approval_matrix(ceiling, request_mode):
     expected = {
-        ("readonly_agy_bus", "readonly_only"): READONLY,
-        ("readonly_agy_bus", "allow_host_commands"): READONLY,
+        ("readonly_gemini_bus", "readonly_only"): READONLY,
+        ("readonly_gemini_bus", "allow_host_commands"): READONLY,
         ("allowlist", "readonly_only"): {"list_tasks"},
         ("allowlist", "allow_host_commands"): EXPLICIT,
     }.get((ceiling, request_mode), frozenset())
-    assert policy.READONLY_AGY_BUS_TOOLS == READONLY
+    assert policy.READONLY_GEMINI_BUS_TOOLS == READONLY
     tools, label = policy.compute_effective_approval_tools(ceiling, EXPLICIT | {"*"}, request_mode)
     assert isinstance(tools, frozenset) and tools == expected
     assert label == (ceiling if expected else "deny")
@@ -910,7 +910,7 @@ def test_approval_matrix(ceiling, request_mode):
         assert verdict["reason"] and verdict["canonical_tool"] == tool
 
 
-@pytest.mark.parametrize("name", ["agy-bus: run host command", "list_tasks", "cancel_task", "agy-bus/custom", "other"])
+@pytest.mark.parametrize("name", ["gemini-bus: run host command", "list_tasks", "cancel_task", "gemini-bus/custom", "other"])
 def test_tool_approval_cap_and_live_host_gates(name):
     kwargs = dict(
         daemon_policy="allowlist",
@@ -1180,7 +1180,7 @@ def test_host_readiness_truth_table(tmp_path, commands, case, error):
 @pytest.mark.parametrize(
     "env,ancestors,relative",
     [
-        ({"AGY_BUS_IN_HOST_COMMAND": "1"}, [], "."),
+        ({"GEMINI_BUS_IN_HOST_COMMAND": "1"}, [], "."),
         ({"APP_SANDBOX_CONTAINER_ID": "com.google.GeminiMacOS.helper"}, [], "."),
         ({}, ["shell", "/Applications/Gemini.app/Contents/Frameworks/helper"], "."),
         ({}, ["/custom/Gemini.app/Contents/MacOS/Gemini --arg"], "."),
@@ -1286,7 +1286,7 @@ def _legacy_database(tmp_path, version):
     assert db.mark_subagent_ax_invoked(tid)
     db.mark_subagent_running(tid, "live", dispatch_mode="fresh", mount_dir=str(tmp_path))
     db.update_subagent_progress(tid, redispatch_count=2, continue_count=3, extended_count=1)
-    db.record_approval_audit(tid, "live", "List Tasks", "list_tasks", "readonly_agy_bus", "allow", "allowed")
+    db.record_approval_audit(tid, "live", "List Tasks", "list_tasks", "readonly_gemini_bus", "allow", "allowed")
     _enqueue(tmp_path, conv_id="followup")
     db.complete_subagent_task(_enqueue(tmp_path), "failed", error="original error", exit_code=13)
     with closing(db.connect_db()) as conn:
@@ -1637,7 +1637,7 @@ def test_followup_claim_populates_conv_id_and_read_host_workspace_activity(tmp_p
     from gemini_subagent.host import db as host_db
 
     bus = tmp_path / "bus"
-    monkeypatch.setenv("AGY_BUS_DIR", str(bus))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(bus))
     # Missing bus.db without host_state is clean, not degraded; explicit null quarantine degrades fail-closed.
     snap = db.read_host_workspace_activity(bus)
     assert snap["db_checked"] is False
@@ -1680,11 +1680,11 @@ def test_followup_claim_populates_conv_id_and_read_host_workspace_activity(tmp_p
 
 
 def test_policy_strict_prefix_host_commands_false():
-    # Non-agy-bus MCP server prefix is NOT stripped.
+    # Non-gemini-bus MCP server prefix is NOT stripped.
     assert policy.canonicalize_tool_name("mcp__other__list_tasks") == "mcp__other__list_tasks"
     verdict = policy.evaluate_tool_approval(
         "mcp__other__list_tasks",
-        daemon_policy="readonly_agy_bus",
+        daemon_policy="readonly_gemini_bus",
         daemon_allowlist=(),
         request_mode="allow_host_commands",
         approvals_so_far=0,
@@ -1694,16 +1694,16 @@ def test_policy_strict_prefix_host_commands_false():
     )
     assert not verdict["allowed"] and verdict["reason"] == "tool_not_allowed"
 
-    # host_commands=False strips ALL agy-bus tools including cancel_task, keeps non-host tools.
+    # host_commands=False strips ALL gemini-bus tools including cancel_task, keeps non-host tools.
     tools, label = policy.compute_effective_approval_tools(
         "allowlist", {"run_host_command", "cancel_task", "list_tasks", "custom_tool"}, "allow_host_commands", host_commands=False
     )
     assert tools == frozenset({"custom_tool"}) and label == "allowlist"
-    assert policy.compute_effective_approval_tools("readonly_agy_bus", (), "readonly_only", host_commands=False) == (
+    assert policy.compute_effective_approval_tools("readonly_gemini_bus", (), "readonly_only", host_commands=False) == (
         frozenset(),
         "deny",
     )
-    for blocked_tool in ("run_host_command", "cancel_task", "list_tasks", "agy-bus:custom_tool"):
+    for blocked_tool in ("run_host_command", "cancel_task", "list_tasks", "gemini-bus:custom_tool"):
         res = policy.evaluate_tool_approval(
             blocked_tool,
             daemon_policy="allowlist",
@@ -1885,7 +1885,7 @@ def test_read_host_workspace_activity_strict_db_and_fallback_validation(tmp_path
     from gemini_subagent.host import db as host_db
 
     bus = tmp_path / "bus"
-    monkeypatch.setenv("AGY_BUS_DIR", str(bus))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(bus))
 
     # Valid bus.db does NOT union stale host_state.json quarantines.
     host_db.init_db(bus)
@@ -1954,15 +1954,15 @@ def test_host_prefixed_custom_allowlist_preserves_host_scope():
         host_commands=True,
     )
     # Generator allowlist with host-prefixed custom tool rejects unprefixed card and enforces host gates.
-    gen = (name for name in ["agy-bus:custom_tool"])
+    gen = (name for name in ["gemini-bus:custom_tool"])
     bare = policy.evaluate_tool_approval(
         "custom_tool", daemon_allowlist=gen, host_worker_alive=True, workspace_quarantined=False, **base
     )
     assert not bare["allowed"] and bare["reason"] == "tool_not_allowed"
 
     prefixed_ok = policy.evaluate_tool_approval(
-        "agy-bus:custom_tool",
-        daemon_allowlist=["agy-bus:custom_tool"],
+        "gemini-bus:custom_tool",
+        daemon_allowlist=["gemini-bus:custom_tool"],
         host_worker_alive=True,
         workspace_quarantined=False,
         **base,
@@ -1970,8 +1970,8 @@ def test_host_prefixed_custom_allowlist_preserves_host_scope():
     assert prefixed_ok["allowed"] and prefixed_ok["reason"] == "allowed"
 
     prefixed_offline = policy.evaluate_tool_approval(
-        "agy-bus:custom_tool",
-        daemon_allowlist=["agy-bus:custom_tool"],
+        "gemini-bus:custom_tool",
+        daemon_allowlist=["gemini-bus:custom_tool"],
         host_worker_alive=False,
         workspace_quarantined=False,
         **base,
@@ -1979,8 +1979,8 @@ def test_host_prefixed_custom_allowlist_preserves_host_scope():
     assert not prefixed_offline["allowed"] and prefixed_offline["reason"] == "host_worker_offline"
 
     prefixed_quarantined = policy.evaluate_tool_approval(
-        "agy-bus:custom_tool",
-        daemon_allowlist=["agy-bus:custom_tool"],
+        "gemini-bus:custom_tool",
+        daemon_allowlist=["gemini-bus:custom_tool"],
         host_worker_alive=True,
         workspace_quarantined=True,
         **base,
@@ -1990,7 +1990,7 @@ def test_host_prefixed_custom_allowlist_preserves_host_scope():
     # Explicitly bare-allowlisted custom tool still works offline; built-in _HOST_TOOLS still allow bare card when live.
     both_bare = policy.evaluate_tool_approval(
         "custom_tool",
-        daemon_allowlist=["agy-bus:custom_tool", "custom_tool"],
+        daemon_allowlist=["gemini-bus:custom_tool", "custom_tool"],
         host_worker_alive=False,
         workspace_quarantined=True,
         **base,
@@ -1998,7 +1998,7 @@ def test_host_prefixed_custom_allowlist_preserves_host_scope():
     assert both_bare["allowed"]
     builtin_bare = policy.evaluate_tool_approval(
         "run_host_command",
-        daemon_allowlist=["agy-bus:run_host_command"],
+        daemon_allowlist=["gemini-bus:run_host_command"],
         host_worker_alive=True,
         workspace_quarantined=False,
         **base,
@@ -2006,7 +2006,7 @@ def test_host_prefixed_custom_allowlist_preserves_host_scope():
     assert builtin_bare["allowed"]
     builtin_offline = policy.evaluate_tool_approval(
         "run_host_command",
-        daemon_allowlist=["agy-bus:run_host_command"],
+        daemon_allowlist=["gemini-bus:run_host_command"],
         host_worker_alive=False,
         workspace_quarantined=False,
         **base,
@@ -2036,13 +2036,13 @@ def test_dual_allowlist_allow_host_commands_strict_true(tmp_path, flag):
 
 
 def test_unicode_whitespace_trimming_in_tool_names():
-    assert policy.is_host_prefixed_tool("「\u3000agy-bus:custom_tool」")
-    assert policy.is_host_prefixed_tool("\u00a0『\u3000mcp__agy_bus__run_host_command』\u3000？")
-    assert policy.is_host_prefixed_tool("?\u3000agy-bus:run_host_command")
-    assert policy.is_host_prefixed_tool("？「agy-bus:custom_tool」")
-    assert policy.canonicalize_tool_name("agy-bus:\u3000run_host_command") == "run_host_command"
-    assert policy.canonicalize_tool_name("「\u3000agy-bus:\u00a0『Run\u3000Host Command』\u3000?」") == "run_host_command"
-    assert policy.canonicalize_tool_name("?agy-bus:run_host_command") == "?agy_bus:run_host_command"
+    assert policy.is_host_prefixed_tool("「\u3000gemini-bus:custom_tool」")
+    assert policy.is_host_prefixed_tool("\u00a0『\u3000mcp__gemini_bus__run_host_command』\u3000？")
+    assert policy.is_host_prefixed_tool("?\u3000gemini-bus:run_host_command")
+    assert policy.is_host_prefixed_tool("？「gemini-bus:custom_tool」")
+    assert policy.canonicalize_tool_name("gemini-bus:\u3000run_host_command") == "run_host_command"
+    assert policy.canonicalize_tool_name("「\u3000gemini-bus:\u00a0『Run\u3000Host Command』\u3000?」") == "run_host_command"
+    assert policy.canonicalize_tool_name("?gemini-bus:run_host_command") == "?gemini_bus:run_host_command"
 
 
 def test_surrogate_safe_serialization_in_daemon_state():
@@ -2171,7 +2171,7 @@ def test_detect_recursive_skill_files_per_root_budget_sorted_bfs_and_cap_warning
 def test_parse_tool_allowlist_rejects_control_chars_before_stripping():
     entries = [
         " list_tasks ",
-        " agy-bus:Run Host Command ",
+        " gemini-bus:Run Host Command ",
         "\nrun_host_command",
         "run_host_command\r",
         "\tget_task_status",
@@ -2186,7 +2186,7 @@ def test_parse_tool_allowlist_rejects_control_chars_before_stripping():
     ]
     tools, raw = policy.parse_tool_allowlist(entries)
     assert tools == frozenset({"list_tasks", "run_host_command"})
-    assert raw == ("list_tasks", "agy-bus:Run Host Command")
+    assert raw == ("list_tasks", "gemini-bus:Run Host Command")
 
     cfg = policy.get_approval_policy_config(
         {
@@ -2208,12 +2208,12 @@ def test_canonicalize_tool_name_rejects_control_chars_and_ascii_only_lowercase()
         "list\rtasks",
         "list\x1ctasks",
         "list\x1ftasks",
-        "agy-bus:\x1flist_tasks",
-        "agy-bus\x1f:list_tasks",
+        "gemini-bus:\x1flist_tasks",
+        "gemini-bus\x1f:list_tasks",
         "list\x7ftasks",
         "list\u0085tasks",
         "\u200blist_tasks",
-        "\u200bagy-bus:list_tasks",
+        "\u200bgemini-bus:list_tasks",
         "list\u202etasks",
         "\ufefflist_tasks",
     ):
@@ -2222,7 +2222,7 @@ def test_canonicalize_tool_name_rejects_control_chars_and_ascii_only_lowercase()
         assert not policy.is_host_prefixed_tool(bad)
         verdict = policy.evaluate_tool_approval(
             bad,
-            daemon_policy="readonly_agy_bus",
+            daemon_policy="readonly_gemini_bus",
             daemon_allowlist=(),
             request_mode="readonly_only",
             approvals_so_far=0,
@@ -2237,11 +2237,11 @@ def test_canonicalize_tool_name_rejects_control_chars_and_ascii_only_lowercase()
     # ASCII-only lowercasing: U+212A KELVIN SIGN must NEVER fold to ASCII 'k'.
     kelvin = "get_tas\u212a_status"
     assert policy.canonicalize_tool_name(kelvin) == kelvin
-    assert policy.canonicalize_tool_name(f"AGY-BUS:{kelvin}") == kelvin
-    assert policy.is_host_prefixed_tool(f"AGY-BUS:{kelvin}")
+    assert policy.canonicalize_tool_name(f"GEMINI-BUS:{kelvin}") == kelvin
+    assert policy.is_host_prefixed_tool(f"GEMINI-BUS:{kelvin}")
     verdict = policy.evaluate_tool_approval(
         kelvin,
-        daemon_policy="readonly_agy_bus",
+        daemon_policy="readonly_gemini_bus",
         daemon_allowlist=(),
         request_mode="readonly_only",
         approvals_so_far=0,

@@ -81,7 +81,7 @@ def _label(role):
 
 
 def _plist_path(role):
-    key = "AGY_PLIST_PATH" if role == "host" else "SUBAGENT_PLIST_PATH"
+    key = "GEMINI_BUS_PLIST_PATH" if role == "host" else "SUBAGENT_PLIST_PATH"
     override = os.getenv(key, "").strip()
     if override:
         return Path(override).expanduser().absolute()
@@ -268,7 +268,7 @@ def _render_service(role, existing, *, include_ambient_env: bool = True):
     data = plistlib.loads(template.read_bytes())
     data["Umask"] = 63
     settings = data["EnvironmentVariables"]
-    settings["AGY_BUS_DIR"] = str(host_db.get_bus_dir() if include_ambient_env else host_db.DEFAULT_BUS_DIR.expanduser())
+    settings["GEMINI_BUS_DIR"] = str(host_db.get_bus_dir() if include_ambient_env else host_db.DEFAULT_BUS_DIR.expanduser())
     if role == "subagent":
         install_dir = _effective_install_dir(existing, env=environ)
         helper_bin = _effective_helper_bin(install_dir, existing, env=environ)
@@ -288,16 +288,16 @@ def _render_service(role, existing, *, include_ambient_env: bool = True):
         )
         data["ProgramArguments"] = [str(install_dir / "GeminiSubagent.app" / LAUNCHER)]
     else:
-        keys = (*settings, "AGY_ALLOWED_ROOTS", "AGY_ALLOW_HOST_COMMANDS", "AGY_MAX_WORKERS")
+        keys = (*settings, "GEMINI_BUS_ALLOWED_ROOTS", "GEMINI_BUS_ALLOW_HOST_COMMANDS", "GEMINI_BUS_MAX_WORKERS")
         data["ProgramArguments"] = [str(_bin("worker"))]
         data["WorkingDirectory"] = str(Path.home() if PACKAGE.parent.name == "site-packages" else PROJECT)
-    settings.update({k: environ[k] for k in keys if k not in ("PATH", "AGY_BUS_DIR") and k in environ})
+    settings.update({k: environ[k] for k in keys if k not in ("PATH", "GEMINI_BUS_DIR") and k in environ})
     settings.update(existing.get("EnvironmentVariables", {}))
     if role == "subagent":
         settings.pop("GEMINI_SUBAGENT_DAEMON_BIN", None)
         settings["GEMINI_SUBAGENT_INSTALL_DIR"] = str(install_dir)
         settings["GEMINI_SUBAGENT_HELPER_BIN"] = str(helper_bin)
-    base = Path(settings["SUBAGENT_STATE_DIR" if role == "subagent" else "AGY_BUS_DIR"])
+    base = Path(settings["SUBAGENT_STATE_DIR" if role == "subagent" else "GEMINI_BUS_DIR"])
     if not base.is_absolute():
         raise ValueError(f"LaunchAgent needs an absolute state path, got {base}")
     for key, stream in (("StandardOutPath", "stdout"), ("StandardErrorPath", "stderr")):
@@ -347,12 +347,12 @@ def _validate_install_dir(install_dir: Path) -> Path | None:
         *(home / path for path in CONFIGS.values()),
         home / ".agents/skills", home / ".codex/skills", home / ".claude/skills", home / ".cursor/skills",
     )
-    buses = (local / "share/agy-bus", local / "state/agy-bus", host_db.get_bus_dir())
+    buses = (local / "share/gemini-bus", local / "state/gemini-bus", host_db.get_bus_dir())
     if (
         ".." in install_dir.parts
         or install_dir.is_symlink()
         or any(p.is_symlink() and p not in (Path("/var"), Path("/tmp")) for p in install_dir.parents)
-        or "agy-bus" in (part.casefold() for part in install_dir.parts)
+        or "gemini-bus" in (part.casefold() for part in install_dir.parts)
         or any(_contains(install_dir, path) for path in shared)
         or any(_contains(install_dir, bus) or _contains(bus, install_dir) for bus in buses)
     ):
@@ -389,8 +389,7 @@ def _mark_install_dir(install_dir: Path) -> None:
 
 def _validate_plist_target(path: Path, label: str) -> dict:
     if (
-        path.name.casefold() == "com.local.agy-bus.worker.plist"
-        or path.is_symlink()
+        path.is_symlink()
         or path.parent.is_symlink()
         or any(p.is_symlink() and p not in (Path("/var"), Path("/tmp")) for p in path.parents)
     ):
@@ -428,8 +427,8 @@ def _install_overrides(args):
     return {
         "subagent": daemon_options,
         "host": {
-            "AGY_MAX_WORKERS": args.max_workers,
-            "AGY_ALLOWED_ROOTS": os.pathsep.join(roots) if roots is not None else None,
+            "GEMINI_BUS_MAX_WORKERS": args.max_workers,
+            "GEMINI_BUS_ALLOWED_ROOTS": os.pathsep.join(roots) if roots is not None else None,
         },
     }
 
@@ -710,12 +709,12 @@ def _setup(args):
                     settings[k] = v
         settings.update(managed_env)
         if mcp_args:
-            settings.pop("AGY_BUS_DIR", None)
+            settings.pop("GEMINI_BUS_DIR", None)
             settings.pop("SUBAGENT_STATE_DIR", None)
         else:
             settings.pop("SUBAGENT_VM_MODE", None)
             settings.pop("SUBAGENT_VM_CONFIG", None)
-            settings["AGY_BUS_DIR"] = str(host_db.get_bus_dir() if os.getenv("AGY_BUS_DIR") else home / ".local/state/agy-bus")
+            settings["GEMINI_BUS_DIR"] = str(host_db.get_bus_dir() if os.getenv("GEMINI_BUS_DIR") else home / ".local/state/gemini-bus")
             settings["SUBAGENT_STATE_DIR"] = str(
                 sub_db.get_state_dir() if os.getenv("SUBAGENT_STATE_DIR") else home / ".local/state" / NAME
             )
@@ -930,7 +929,7 @@ def _intersection(folders, state, quarantined, *, allow_unrestricted_roots=False
             effective.append(target)
     return {
         "connected_folders": folders,
-        "agy_allowed_roots": roots,
+        "gemini_bus_allowed_roots": roots,
         "effective_dispatch_roots": effective,
         "connected_only": [f for f in folders if f not in effective and not any(policy.paths_overlap(f, r) for r in roots)],
         "allowed_only": [r for r in roots if not any(policy.paths_overlap(r, f) for f in folders)],
@@ -1596,12 +1595,12 @@ def main(argv=None):
     install.add_argument("--codesign-identity")
     install.add_argument("--allowed-roots", metavar="PATHS", help="Colon-separated absolute roots for the host worker")
     install.add_argument("--max-concurrent-tasks", type=_positive, metavar="N", help="Daemon task limit")
-    install.add_argument("--approval-policy", choices=("deny", "readonly_agy_bus", "allowlist"))
+    install.add_argument("--approval-policy", choices=("deny", "readonly_gemini_bus", "allowlist"))
     install.add_argument("--approval-allowlist", metavar="TOOLS", help="Comma-separated tools for the daemon")
     install.add_argument("--max-workers", type=_positive, metavar="N", help="Host worker limit")
     install.add_argument(
         "--allow-unrestricted-roots", action="store_true",
-        help="Allow connected folders when AGY_ALLOWED_ROOTS is empty",
+        help="Allow connected folders when GEMINI_BUS_ALLOWED_ROOTS is empty",
     )
     setup = commands.add_parser("setup-agent", help="Configure MCP and install the delegation skill")
     setup.add_argument("--agent", choices=(*CONFIGS, "all"), required=True)

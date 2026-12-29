@@ -22,7 +22,7 @@
         <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>SUBAGENT_STATE_DIR</key>
         <string>__STATE_DIR__</string>
-        <key>AGY_BUS_DIR</key>
+        <key>GEMINI_BUS_DIR</key>
         <string>__BUS_DIR__</string>
         <key>GEMINI_SUBAGENT_INSTALL_DIR</key>
         <string>__INSTALL_DIR__</string>

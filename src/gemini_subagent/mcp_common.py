@@ -250,7 +250,7 @@ def normalize_allowed_roots(items: Iterable[Any]) -> tuple[list[str], bool]:
 
 
 def parse_allowed_roots_env(raw: str | None) -> tuple[list[str], bool]:
-    """Validate AGY_ALLOWED_ROOTS, including that the result can round-trip through the environment."""
+    """Validate GEMINI_BUS_ALLOWED_ROOTS, including that the result can round-trip through the environment."""
     if not isinstance(raw, str) or not raw.strip() or has_control_chars(raw):
         return [], False
     roots, valid = normalize_allowed_roots(raw.split(os.pathsep))

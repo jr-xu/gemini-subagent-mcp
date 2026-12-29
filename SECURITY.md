@@ -39,7 +39,7 @@ ad-hoc 签名在升级后可能因代码哈希变化而失去辅助功能授权�
 
 ## 目录与队列
 
-默认 `host_commands=true` 时，任务派发端要求真实目标目录位于 **Connected Folders ∩ AGY_ALLOWED_ROOTS**。选择最深匹配的连接目录，排除 `/`、`/Users`、`/Volumes`、`/tmp`、`/private/tmp` 及对应 `/System/Volumes/Data` 宽泛根。worker 心跳失效、命令关闭、根列表为空或无效、目录不匹配、工作区被隔离或隔离查询出错时，预检失败。若 `bus.db` 缺失，MCP 会退回心跳中的隔离列表（字段缺失时按空列表处理，值为 `null` 或条目格式非法时 fail-closed 返回 `host_quarantine_unavailable`）。daemon 的 `read_host_workspace_activity` 用 `db_checked` 区分已查库和缺库，缺库时仍需校验心跳中的隔离数据，非法数据会置 `degraded=true`。保持 `SUBAGENT_ALLOW_UNRESTRICTED_ROOTS=0`，设为 `1` 会放行未配置的空根列表。
+默认 `host_commands=true` 时，任务派发端要求真实目标目录位于 **Connected Folders ∩ GEMINI_BUS_ALLOWED_ROOTS**。选择最深匹配的连接目录，排除 `/`、`/Users`、`/Volumes`、`/tmp`、`/private/tmp` 及对应 `/System/Volumes/Data` 宽泛根。worker 心跳失效、命令关闭、根列表为空或无效、目录不匹配、工作区被隔离或隔离查询出错时，预检失败。若 `bus.db` 缺失，MCP 会退回心跳中的隔离列表（字段缺失时按空列表处理，值为 `null` 或条目格式非法时 fail-closed 返回 `host_quarantine_unavailable`）。daemon 的 `read_host_workspace_activity` 用 `db_checked` 区分已查库和缺库，缺库时仍需校验心跳中的隔离数据，非法数据会置 `degraded=true`。保持 `SUBAGENT_ALLOW_UNRESTRICTED_ROOTS=0`，设为 `1` 会放行未配置的空根列表。
 
 安装 worker 时可用 `--allowed-roots PATHS` 指定冒号分隔的绝对路径，只允许必要的项目目录。直接调用命令执行服务不经过任务派发预检。worker 未设置根列表时不限制 cwd，且 cwd 检查无法约束绝对路径、`cd`、子进程或网络。`host_commands=false` 允许仅应用任务跳过 worker 就绪要求，仍需连接目录，也不会撤销已有工具权限。
 
@@ -54,12 +54,12 @@ ad-hoc 签名在升级后可能因代码哈希变化而失去辅助功能授权�
 | daemon 策略 | 可自动批准的最大集合 |
 |---|---|
 | `deny`（默认或未知值） | 无 |
-| `readonly_agy_bus` | `get_task_status`、`read_task_output`、`list_tasks`、`get_host_info` |
+| `readonly_gemini_bus` | `get_task_status`、`read_task_output`、`list_tasks`、`get_host_info` |
 | `allowlist` | `SUBAGENT_TOOL_APPROVAL_ALLOWLIST` 指定的逗号分隔工具名，规范化后精确匹配，忽略通配符条目 |
 
 请求 `tool_approval_mode=deny` 禁止自动点击，`readonly_only` 再与四个查询工具取交集，`allow_host_commands` 仍受上表限制。任务派发预检要求 daemon 在线且 MCP 进程允许派发。心跳缺少 `allow_dispatch` 时按允许处理，字段存在时只接受布尔值 `true`。超出审批上限或申请自动审批但无可用工具时拒绝入队。`doctor` 在 daemon 离线时按当前环境与 plist 预测配置，此时 MCP 健康检查的 `dispatch_allowed` 为 `false`。
 
-在 `allowlist` 模式下，daemon 发布清洗后保留前缀的条目。策略层在 `host_commands=false` 时排除六个命令工具（含 `cancel_task`）以及带命令服务前缀的条目。工具名规范化只剥离识别出的 agy-bus 前缀，保留第三方 `mcp__*__` 前缀，拒绝 Unicode 控制/格式字符并仅做 ASCII 小写折叠。当 `host_commands=false`、worker 离线或工作区被隔离时，daemon 会向 helper 传递 `--deny-host-prefixed`；对仅允许带前缀的自定义条目传递 `--require-host-prefixed`，在点击前按原名复核并在记录审计前再次校验。
+在 `allowlist` 模式下，daemon 发布清洗后保留前缀的条目。策略层在 `host_commands=false` 时排除六个命令工具（含 `cancel_task`）以及带命令服务前缀的条目。工具名规范化只剥离识别出的 gemini-bus 前缀，保留第三方 `mcp__*__` 前缀，拒绝 Unicode 控制/格式字符并仅做 ASCII 小写折叠。当 `host_commands=false`、worker 离线或工作区被隔离时，daemon 会向 helper 传递 `--deny-host-prefixed`；对仅允许带前缀的自定义条目传递 `--require-host-prefixed`，在点击前按原名复核并在记录审计前再次校验。
 
 只读结果也可能泄露敏感数据。工具名匹配无法验证参数或命令安全性，放行 `run_host_command` 意味着信任任意命令。手动授权、应用已有持久授权和未出现确认卡的操作不受自动点击策略控制。
 
@@ -70,7 +70,7 @@ ad-hoc 签名在升级后可能因代码哈希变化而失去辅助功能授权�
 ## 防递归
 
 1. **注册隔离**。外部代理使用任务派发 MCP（`gemini-subagent-mcp`），Gemini.app Local MCP 只接命令执行 MCP（`gemini-subagent-host-mcp`）。禁止把任务派发技能放到 `~/.gemini/config/skills/` 或 `~/.gemini/skills/`，策略模块提供误装扫描。宿主机代理与虚拟机 MCP 都会检查派发来源。
-2. **命令来源**。worker 注入 `AGY_BUS_IN_HOST_COMMAND=1` 和 `AGY_BUS_HOST_TASK_ID` 并剥离 `SUBAGENT_ALLOW_NESTED`，任务派发端拒绝带前者的派发。
+2. **命令来源**。worker 注入 `GEMINI_BUS_IN_HOST_COMMAND=1` 和 `GEMINI_BUS_HOST_TASK_ID` 并剥离 `SUBAGENT_ALLOW_NESTED`，任务派发端拒绝带前者的派发。
 3. **应用来源**。检查 `APP_SANDBOX_CONTAINER_ID` 中的 Gemini 标识及 Gemini.app 祖先进程，命中即拒绝。
 4. **任务路径**。进程当前目录及原始/解析后的目标 `cwd` 若含 `.gemini-task` 路径分量（兼容 APFS 大小写折叠与 NFD 归一化）即拒绝。
 
@@ -87,6 +87,6 @@ ad-hoc 签名在升级后可能因代码哈希变化而失去辅助功能授权�
 ## 独立停用与处置
 
 - 在所有任务派发 MCP 进程和 daemon 的实际启动环境设置 `SUBAGENT_ALLOW_DISPATCH=0`，阻断新派发及 daemon 领取。
-- 在实际运行的 worker 环境设置 `AGY_ALLOW_HOST_COMMANDS=0`，阻断新的命令执行。复用旧 worker 时应管理对应服务。
+- 在实际运行的 worker 环境设置 `GEMINI_BUS_ALLOW_HOST_COMMANDS=0`，阻断新的命令执行。
 
 修改后重新加载对应 LaunchAgent、重启相关 MCP 客户端并检查健康信息。终端临时 export 不会更新已运行服务。两个开关独立，均不能保证终止已启动的进程。发现异常时先隔离客户端，检查两端在途任务及进程，按 ID 取消，保留脱敏日志和审批记录，核查改动并轮换可能暴露的凭据。

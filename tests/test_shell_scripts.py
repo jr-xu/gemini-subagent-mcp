@@ -345,7 +345,7 @@ def test_install_and_uninstall_sh_reject_unsafe_targets(tmp_path, script_env):
     (managed / ".gemini-subagent-install").touch()
     link = tmp_path / "link"
     link.symlink_to(managed)
-    bus = home / ".local/state/agy-bus"
+    bus = home / ".local/state/gemini-bus"
     bus.mkdir(parents=True)
     (bus / ".gemini-subagent-install").touch()
     (bus / "bus.db").touch()
@@ -384,14 +384,14 @@ def test_shared_and_bus_ancestors_never_managed(tmp_path, script_env, script):
         target.mkdir(parents=True)
         if script == "uninstall.sh":
             (target / ".gemini-subagent-install").touch()
-            (target / "agy-bus").mkdir()
-            (target / "agy-bus/bus.db").write_bytes(b"protected")
+            (target / "gemini-bus").mkdir()
+            (target / "gemini-bus/bus.db").write_bytes(b"protected")
         args.extend((home, home / bus, target))
 
     # One Bash loop per script. The subshell preserves $0 and isolates errexit and exit.
     loop = """
     while (( $# )); do
-        export HOME="$1" AGY_BUS_DIR="$2"
+        export HOME="$1" GEMINI_BUS_DIR="$2"
         target="$3"
         shift 3
         args=(--dir "$target")
@@ -418,7 +418,7 @@ def test_shared_and_bus_ancestors_never_managed(tmp_path, script_env, script):
 def test_standalone_script_rejects_bus_ancestor(tmp_path, script_env, script):
     target = Path(script_env["HOME"]) / "custom"
     target.mkdir()
-    script_env["AGY_BUS_DIR"] = str(target / "data")
+    script_env["GEMINI_BUS_DIR"] = str(target / "data")
     if script == "uninstall.sh":
         (target / ".gemini-subagent-install").touch()
     before = snapshot(tmp_path)
@@ -485,7 +485,7 @@ def test_uninstall_sh_scope_and_dry_run(tmp_path, script_env, all_configs):
     external.unlink()
     external.symlink_to(home / "unrelated")
     state = home / ".local/state/gemini-subagent"
-    bus = home / ".local/state/agy-bus/bus.db"
+    bus = home / ".local/state/gemini-bus/bus.db"
     skill = home / ".agents/skills/gemini-subagent"
     for folder in (state, bus.parent, skill):
         folder.mkdir(parents=True)
@@ -724,7 +724,7 @@ def test_skill_contracts(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.setenv("SUBAGENT_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setenv("AGY_BUS_DIR", str(tmp_path / "bus"))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(tmp_path / "bus"))
     monkeypatch.setattr(
         sub_mcp,
         "_probe",

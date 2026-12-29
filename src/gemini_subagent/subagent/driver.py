@@ -121,7 +121,7 @@ def _prompt(project_dir: Path, mount_dir: str, task_id: str, instruction: str, h
     if host_commands_ready:
         prompt += (
             " Use native file tools to read/write code and result.md, and run host commands "
-            f'(tests, builds, lint, git, CLI) via agy-bus run_host_command(cwd="{project}").'
+            f'(tests, builds, lint, git, CLI) via gemini-bus run_host_command(cwd="{project}").'
         )
     return prompt
 

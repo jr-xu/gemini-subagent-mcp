@@ -34,7 +34,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setenv("AGY_BUS_DIR", str(tmp_path / "bus"))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(tmp_path / "bus"))
     monkeypatch.setenv("SUBAGENT_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("GEMINI_SUBAGENT_HELPER_BIN", str(tmp_path / "helper"))
     monkeypatch.setattr(cli, "APP", tmp_path / "Gemini.app")
@@ -95,7 +95,7 @@ LAYERS = {
         plist_path plist_exists plist_drift mcp_tools mcp_tools_bytes pool""",
     "gemini_app": """installed version running ax_trusted active_user_alias backup_warning_suppressed screen_locked password_required
         display_asleep main_window_ready sidebar_ready ui_warning connected_folders ax_check_source ax_check_at ax_check_error""",
-    "allowlist_intersection": "connected_folders agy_allowed_roots effective_dispatch_roots connected_only allowed_only",
+    "allowlist_intersection": "connected_folders gemini_bus_allowed_roots effective_dispatch_roots connected_only allowed_only",
     "southbound_host": """bus_dir db_ok schema_ready db_error worker_alive worker_pid worker_version worker_degraded
         pending_completions heartbeat_age_seconds allow_host_commands env_source env_degraded quarantined_workspaces
         tools mcp_tools mcp_tools_bytes""",
@@ -290,9 +290,9 @@ def test_backup_warning_plist_read_only(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     ("folder", "suppressed", "warn"),
     [
-        ("/Volumes/My Shared Files/agy_lab", False, True),
-        ("/Volumes/My Shared Files/agy_lab", True, False),
-        ("/Volumes/My Shared Files2/agy_lab", False, False),
+        ("/Volumes/My Shared Files/work_lab", False, True),
+        ("/Volumes/My Shared Files/work_lab", True, False),
+        ("/Volumes/My Shared Files2/work_lab", False, False),
     ],
 )
 def test_doctor_virtiofs_backup_hint(tmp_path, healthy, capsys, folder, suppressed, warn):
@@ -402,7 +402,7 @@ def test_offline_doctor_ignores_foreign_plist(daemon_plist, tmp_path, monkeypatc
     config = plistlib.loads(daemon_plist.read_bytes())
     config["Label"] = "com.other.service"
     config["EnvironmentVariables"].update(
-        SUBAGENT_ALLOW_DISPATCH="1", SUBAGENT_TOOL_APPROVAL_POLICY="readonly_agy_bus",
+        SUBAGENT_ALLOW_DISPATCH="1", SUBAGENT_TOOL_APPROVAL_POLICY="readonly_gemini_bus",
         SUBAGENT_ALLOW_UNRESTRICTED_ROOTS="1", GEMINI_SUBAGENT_INSTALL_DIR=str(tmp_path / "foreign"),
         GEMINI_SUBAGENT_HELPER_BIN=str(tmp_path / "foreign-helper"),
     )
@@ -440,13 +440,13 @@ def test_doctor_security_uses_live_daemon_or_plist(daemon_plist, capsys):
 @pytest.mark.parametrize("alive", [True, False])
 @pytest.mark.parametrize("policy, expected", [
     ("invalid", []), ("deny", []),
-    ("readonly_agy_bus", ["get_host_info", "get_task_status", "list_tasks", "read_task_output"]),
+    ("readonly_gemini_bus", ["get_host_info", "get_task_status", "list_tasks", "read_task_output"]),
     ("allowlist", ["get_host_info", "list_tasks"]),
 ])
 def test_doctor_approval_ceiling(daemon_plist, capsys, monkeypatch, alive, policy, expected):
     from gemini_subagent.subagent import mcp_server
 
-    names = [" agy-bus:List Tasks ", "mcp__agy_bus__get-host-info", "list_tasks", "wild*", "bad?"]
+    names = [" gemini-bus:List Tasks ", "mcp__gemini_bus__get-host-info", "list_tasks", "wild*", "bad?"]
     monkeypatch.setenv("SUBAGENT_TOOL_APPROVAL_ALLOWLIST", "unrelated")
     state = db.read_daemon_state()
     state.pop("allow_dispatch")
@@ -608,10 +608,10 @@ def test_doctor_normal_only_initializes_selected_role(capsys):
 def test_install_real_launcher_idempotent(tmp_path, monkeypatch):
     target = tmp_path / "LaunchAgents/custom.plist"
     monkeypatch.setenv("SUBAGENT_PLIST_PATH", str(target))
-    legacy = tmp_path / "Library/LaunchAgents/com.local.agy-bus.worker.plist"
-    legacy.parent.mkdir(parents=True)
-    legacy.write_bytes(b"old worker")
-    before = legacy.stat()
+    other = tmp_path / "Library/LaunchAgents/com.local.other.worker.plist"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"old worker")
+    before = other.stat()
     builds = []
     monkeypatch.setattr(ax_client, "ensure_helper_binary", lambda **kw: builds.append(kw))
     command = ["install-service", "--role", "subagent", "--no-load"]
@@ -637,7 +637,7 @@ def test_install_real_launcher_idempotent(tmp_path, monkeypatch):
     assert plist["EnvironmentVariables"]["GEMINI_SUBAGENT_HELPER_BIN"] == str(tmp_path / "helper")
     overrides = dict(
         SUBAGENT_STATE_DIR=str(tmp_path / "changed & state"),
-        AGY_BUS_DIR=str(tmp_path / "new bus"),
+        GEMINI_BUS_DIR=str(tmp_path / "new bus"),
         SUBAGENT_DEFAULT_MODEL="pro",
         SUBAGENT_TOOL_APPROVAL_POLICY="allowlist",
         SUBAGENT_TOOL_APPROVAL_ALLOWLIST="list_tasks",
@@ -652,7 +652,7 @@ def test_install_real_launcher_idempotent(tmp_path, monkeypatch):
     assert overrides.items() <= rendered["EnvironmentVariables"].items()
     assert "GEMINI_SUBAGENT_DAEMON_BIN" not in rendered["EnvironmentVariables"]
     assert rendered["StandardErrorPath"].startswith(overrides["SUBAGENT_STATE_DIR"])
-    assert legacy.read_bytes() == b"old worker" and legacy.stat().st_mtime_ns == before.st_mtime_ns
+    assert other.read_bytes() == b"old worker" and other.stat().st_mtime_ns == before.st_mtime_ns
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS codesign")
@@ -675,12 +675,13 @@ def test_built_launcher_enforces_pinned_daemon_and_helper(tmp_path):
     assert res.stdout.strip() == f"args=subagent-daemon|helper={fake_helper}|daemon_env="
 
 
-def test_host_install_preserves_worker_env_and_legacy(tmp_path, monkeypatch, capsys):
+def test_host_install_preserves_worker_env_and_foreign_plist(tmp_path, monkeypatch, capsys):
     target = tmp_path / "agent.plist"
-    legacy = tmp_path / "com.local.agy-bus.worker.plist"
-    legacy.write_bytes(b"old worker")
-    monkeypatch.setenv("AGY_PLIST_PATH", str(target))
-    monkeypatch.setenv("AGY_ALLOWED_ROOTS", str(tmp_path))
+    foreign = tmp_path / "com.local.other.worker.plist"
+    foreign.write_bytes(plistlib.dumps({"Label": "com.local.other.worker"}))
+    foreign_bytes = foreign.read_bytes()
+    monkeypatch.setenv("GEMINI_BUS_PLIST_PATH", str(target))
+    monkeypatch.setenv("GEMINI_BUS_ALLOWED_ROOTS", str(tmp_path))
     command = ["install-service", "--role", "host", "--no-load"]
     assert cli.main(command) == 0
     assert "Gemini Desktop Local MCP Description" in capsys.readouterr().out
@@ -689,14 +690,14 @@ def test_host_install_preserves_worker_env_and_legacy(tmp_path, monkeypatch, cap
     assert plist["Umask"] == 63
     assert plist["ExitTimeOut"] == 150
     assert plist["ProgramArguments"][0].endswith("/gemini-subagent-worker")
-    assert plist["EnvironmentVariables"]["AGY_ALLOWED_ROOTS"] == str(tmp_path)
-    plist["EnvironmentVariables"].update(AGY_TASK_TIMEOUT="216", AGY_ALLOWED_ROOTS="/custom")
+    assert plist["EnvironmentVariables"]["GEMINI_BUS_ALLOWED_ROOTS"] == str(tmp_path)
+    plist["EnvironmentVariables"].update(GEMINI_BUS_TASK_TIMEOUT="216", GEMINI_BUS_ALLOWED_ROOTS="/custom")
     target.write_bytes(plistlib.dumps(plist))
     assert cli.main(command) == 0
     assert plistlib.loads(target.read_bytes()) == plist
-    monkeypatch.setenv("AGY_PLIST_PATH", str(legacy))
+    monkeypatch.setenv("GEMINI_BUS_PLIST_PATH", str(foreign))
     assert cli.main(command) == 1
-    assert legacy.read_bytes() == b"old worker"
+    assert foreign.read_bytes() == foreign_bytes
 
 
 def test_install_service_explicit_overrides_and_env(monkeypatch):
@@ -704,7 +705,7 @@ def test_install_service_explicit_overrides_and_env(monkeypatch):
     monkeypatch.setattr(ax_client, "ensure_helper_binary", lambda **kw: None)
     monkeypatch.setenv("SUBAGENT_MAX_CONCURRENT_TASKS", "3")
     monkeypatch.setenv("SUBAGENT_ALLOW_UNRESTRICTED_ROOTS", "0")
-    monkeypatch.setenv("AGY_MAX_WORKERS", "5")
+    monkeypatch.setenv("GEMINI_BUS_MAX_WORKERS", "5")
     args = ["install-service", "--role", "all", "--no-load"]
     assert cli.main(args) == 0
     daemon, worker = cli._plist_path("subagent"), cli._plist_path("host")
@@ -712,14 +713,14 @@ def test_install_service_explicit_overrides_and_env(monkeypatch):
     settings = saved["EnvironmentVariables"]
     assert settings["SUBAGENT_MAX_CONCURRENT_TASKS"] == "3"
     assert settings["SUBAGENT_ALLOW_UNRESTRICTED_ROOTS"] == "0"
-    assert cli._read_plist(worker)["EnvironmentVariables"]["AGY_MAX_WORKERS"] == "5"
+    assert cli._read_plist(worker)["EnvironmentVariables"]["GEMINI_BUS_MAX_WORKERS"] == "5"
     settings.update(CUSTOM="preserved", SUBAGENT_TOOL_APPROVAL_ALLOWLIST="old")
     daemon.write_bytes(plistlib.dumps(saved))
     monkeypatch.setenv("SUBAGENT_MAX_CONCURRENT_TASKS", "6")
-    monkeypatch.setenv("AGY_MAX_WORKERS", "7")
+    monkeypatch.setenv("GEMINI_BUS_MAX_WORKERS", "7")
     assert cli.main(args) == 0
     assert cli._read_plist(daemon) == saved
-    assert cli._read_plist(worker)["EnvironmentVariables"]["AGY_MAX_WORKERS"] == "5"
+    assert cli._read_plist(worker)["EnvironmentVariables"]["GEMINI_BUS_MAX_WORKERS"] == "5"
     assert cli.main([
         *args, "--max-concurrent-tasks", "8", "--approval-policy", "allowlist",
         "--approval-allowlist", "list_tasks,read_task", "--allow-unrestricted-roots", "--max-workers", "9",
@@ -730,7 +731,7 @@ def test_install_service_explicit_overrides_and_env(monkeypatch):
         "SUBAGENT_TOOL_APPROVAL_ALLOWLIST": "list_tasks,read_task", "SUBAGENT_ALLOW_UNRESTRICTED_ROOTS": "1",
     }
     host_settings = cli._read_plist(worker)["EnvironmentVariables"]
-    assert host_settings["AGY_MAX_WORKERS"] == "9" and not any(k.startswith("SUBAGENT_") for k in host_settings)
+    assert host_settings["GEMINI_BUS_MAX_WORKERS"] == "9" and not any(k.startswith("SUBAGENT_") for k in host_settings)
     assert cli.main([*args, "--approval-allowlist", ""]) == 0
     assert cli._read_plist(daemon)["EnvironmentVariables"]["SUBAGENT_TOOL_APPROVAL_ALLOWLIST"] == ""
 
@@ -739,19 +740,19 @@ def test_install_service_allowed_roots(tmp_path, monkeypatch):
     worker = cli._plist_path("host")
     command = ["install-service", "--role", "host", "--no-load"]
     assert cli.main(command) == 0
-    assert "AGY_ALLOWED_ROOTS" not in cli._read_plist(worker)["EnvironmentVariables"]
+    assert "GEMINI_BUS_ALLOWED_ROOTS" not in cli._read_plist(worker)["EnvironmentVariables"]
     worker.chmod(0o644)
     assert cli.main(command) == 0
     assert worker.stat().st_mode & 0o777 == 0o600
     root = tmp_path / "project A"
     other = tmp_path / "other"
     assert cli.main([*command, "--allowed-roots", f"{root}:{root}/.:{other}"]) == 0
-    assert cli._read_plist(worker)["EnvironmentVariables"]["AGY_ALLOWED_ROOTS"] == f"{root}:{other}"
+    assert cli._read_plist(worker)["EnvironmentVariables"]["GEMINI_BUS_ALLOWED_ROOTS"] == f"{root}:{other}"
     monkeypatch.setattr(cli, "_build_launcher", lambda *args, **kwargs: None)
     monkeypatch.setattr(ax_client, "ensure_helper_binary", lambda **kwargs: None)
     assert cli.main(["install-service", "--role", "all", "--no-load", "--allowed-roots", str(other)]) == 0
-    assert cli._read_plist(worker)["EnvironmentVariables"]["AGY_ALLOWED_ROOTS"] == str(other)
-    assert "AGY_ALLOWED_ROOTS" not in cli._read_plist(cli._plist_path("subagent"))["EnvironmentVariables"]
+    assert cli._read_plist(worker)["EnvironmentVariables"]["GEMINI_BUS_ALLOWED_ROOTS"] == str(other)
+    assert "GEMINI_BUS_ALLOWED_ROOTS" not in cli._read_plist(cli._plist_path("subagent"))["EnvironmentVariables"]
     alias = tmp_path / "alias"
     alias.symlink_to(tmp_path / "has:separator")
     ctrl_alias = tmp_path / "ctrl_alias"
@@ -896,7 +897,7 @@ def test_install_service_rejects_unsafe_dir(tmp_path, kind, monkeypatch):
         elif kind == "home":
             target = tmp_path
         elif kind == "bus":
-            target = tmp_path / "AGY-BUS" / "nested"
+            target = tmp_path / "GEMINI-BUS" / "nested"
         elif kind == "file":
             target.touch()
         elif kind == "nonempty":
@@ -936,9 +937,9 @@ def test_install_all_validates_host_before_writes(tmp_path, monkeypatch, capsys,
     if problem == "foreign":
         cli._write(cli._plist_path("host"), plistlib.dumps({"Label": "com.other.service"}))
     elif problem == "same_target":
-        monkeypatch.setenv("AGY_PLIST_PATH", str(cli._plist_path("subagent")))
+        monkeypatch.setenv("GEMINI_BUS_PLIST_PATH", str(cli._plist_path("subagent")))
     else:
-        monkeypatch.setenv("AGY_POLL_INTERVAL", "bad\x01value")
+        monkeypatch.setenv("GEMINI_BUS_POLL_INTERVAL", "bad\x01value")
     monkeypatch.setattr(cli, "_build_launcher", forbidden)
     monkeypatch.setattr(cli, "_launchctl_reload", forbidden)
     before = snapshot(tmp_path)
@@ -981,7 +982,7 @@ def test_dry_run_no_files(tmp_path, monkeypatch):
 )
 def test_setup_all_preserves_servers_and_skills(tmp_path, monkeypatch, capsys, empty, flags):
     home = tmp_path / "other user"
-    for key in ("AGY_BUS_DIR", "SUBAGENT_STATE_DIR"):
+    for key in ("GEMINI_BUS_DIR", "SUBAGENT_STATE_DIR"):
         monkeypatch.delenv(key)
     paths = {agent: home / rel for agent, rel in cli.CONFIGS.items()}
     old = {
@@ -994,7 +995,7 @@ command = "obsolete"
 [mcp_servers."gemini-subagent".env]
 OLD = "1"
 PATH = "/obsolete"
-AGY_BUS_DIR = "/obsolete"
+GEMINI_BUS_DIR = "/obsolete"
 SUBAGENT_STATE_DIR = "/obsolete"
 SUBAGENT_DEFAULT_WAIT_SECONDS = "1"
 SUBAGENT_MAX_WAIT_SECONDS = "2"
@@ -1046,9 +1047,9 @@ trust_level = "trusted"
             config["PATH"].split(":")
         )
         if flags:
-            assert "AGY_BUS_DIR" not in config and "SUBAGENT_STATE_DIR" not in config
+            assert "GEMINI_BUS_DIR" not in config and "SUBAGENT_STATE_DIR" not in config
         else:
-            assert config["AGY_BUS_DIR"] == str(home / ".local/state/agy-bus")
+            assert config["GEMINI_BUS_DIR"] == str(home / ".local/state/gemini-bus")
             assert config["SUBAGENT_STATE_DIR"] == str(home / ".local/state/gemini-subagent")
         waits = ("120", "150") if agent in ("codex", "antigravity") else ("45", "55")
         assert (config["SUBAGENT_DEFAULT_WAIT_SECONDS"], config["SUBAGENT_MAX_WAIT_SECONDS"]) == waits
@@ -1166,7 +1167,7 @@ def test_setup_agent_switch_back_to_local(tmp_path):
     assert cli.main([*args, "--vm-config", "~/custom.json"]) == 0
     doc = json.loads(path.read_text())
     env = doc["mcpServers"][cli.NAME]["env"]
-    assert "AGY_BUS_DIR" not in env and "SUBAGENT_STATE_DIR" not in env
+    assert "GEMINI_BUS_DIR" not in env and "SUBAGENT_STATE_DIR" not in env
     env.update(SUBAGENT_VM_MODE="1", SUBAGENT_VM_CONFIG="old.json", CUSTOM="keep")
     path.write_text(json.dumps(doc))
     assert cli.main(args) == 0
@@ -1174,7 +1175,7 @@ def test_setup_agent_switch_back_to_local(tmp_path):
     assert entry["args"] == []
     env = entry["env"]
     assert "SUBAGENT_VM_MODE" not in env and "SUBAGENT_VM_CONFIG" not in env
-    assert env["AGY_BUS_DIR"] == str(host.get_bus_dir()) and env["SUBAGENT_STATE_DIR"] == str(db.get_state_dir())
+    assert env["GEMINI_BUS_DIR"] == str(host.get_bus_dir()) and env["SUBAGENT_STATE_DIR"] == str(db.get_state_dir())
     assert env["CUSTOM"] == "keep"
 
 
@@ -1435,9 +1436,9 @@ def test_install_vm_service(tmp_path, vm_config, monkeypatch, capsys):
     reload.assert_called_once_with(f"gui/{os.getuid()}", label, path)
 
 
-@pytest.mark.parametrize("kind", ["symlink", "legacy", "other", "missing"])
+@pytest.mark.parametrize("kind", ["symlink", "other", "missing"])
 def test_install_vm_service_refuses_unsafe_target(tmp_path, vm_config, monkeypatch, kind):
-    path = tmp_path / ("com.local.agy-bus.worker.plist" if kind == "legacy" else "custom.plist")
+    path = tmp_path / "custom.plist"
     monkeypatch.setenv("SUBAGENT_VM_PLIST_PATH", str(path))
     if kind == "symlink":
         path.symlink_to(tmp_path / "target")
@@ -2068,19 +2069,19 @@ def test_doctor_fail_closed_quarantine(tmp_path, healthy, capsys, monkeypatch):
     clean = doctor(capsys, "--role", "subagent", "--strict")
     assert clean["ready"] and clean["security"]["dual_allowlist_ok"] is True
 
-    # 3. Symlinked AGY_BUS_DIR must fail closed rather than looking like a missing bus.db.
+    # 3. Symlinked GEMINI_BUS_DIR must fail closed rather than looking like a missing bus.db.
     real_bus = tmp_path / "real_bus"
     real_bus.mkdir()
     link_bus = tmp_path / "link_bus"
     link_bus.symlink_to(real_bus)
-    monkeypatch.setenv("AGY_BUS_DIR", str(link_bus))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(link_bus))
     sym_report = doctor(capsys, "--role", "subagent", "--strict", code=1)
     assert sym_report["southbound_host"]["quarantined_workspaces"] is None
     assert sym_report["security"]["dual_allowlist_ok"] is False
     assert "Host workspace quarantine status unavailable" in sym_report["issues"]
 
     # 4. NULL workspace_key row inside workspace_quarantine fails closed.
-    monkeypatch.setenv("AGY_BUS_DIR", str(tmp_path / "bus_null"))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(tmp_path / "bus_null"))
     host.init_db()
     host.write_host_state(
         {**(host.read_host_state() or {}), "heartbeat_at": host.utc_now_iso(), "allowed_roots": [str(healthy)]}
@@ -2104,7 +2105,7 @@ def test_cli_logs_rejects_symlinked_bus_and_logs_dir(tmp_path, monkeypatch, caps
     (real_bus / "logs/task_1_deadbeef.log").write_text("task secret\n", encoding="utf-8")
     link_bus = tmp_path / "link_bus"
     link_bus.symlink_to(real_bus)
-    monkeypatch.setenv("AGY_BUS_DIR", str(link_bus))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(link_bus))
     assert cli.main(["logs", "--role", "host"]) == 1
     assert "symlinked bus directory" in capsys.readouterr().err
     assert cli.main(["logs", "--role", "host", "task_1_deadbeef"]) == 1
@@ -2113,7 +2114,7 @@ def test_cli_logs_rejects_symlinked_bus_and_logs_dir(tmp_path, monkeypatch, caps
     normal_bus = tmp_path / "normal_bus"
     normal_bus.mkdir()
     (normal_bus / "logs").symlink_to(real_bus / "logs")
-    monkeypatch.setenv("AGY_BUS_DIR", str(normal_bus))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(normal_bus))
     assert cli.main(["logs", "--role", "host"]) == 1
     assert "symlinked logs directory" in capsys.readouterr().err
     assert cli.main(["logs", "--role", "host", "task_1_deadbeef"]) == 1
@@ -2123,14 +2124,14 @@ def test_cli_logs_rejects_symlinked_bus_and_logs_dir(tmp_path, monkeypatch, caps
     file_bus = tmp_path / "file_bus"
     (file_bus / "logs").mkdir(parents=True)
     (file_bus / "logs/worker.log").symlink_to(tmp_path / "missing_target")
-    monkeypatch.setenv("AGY_BUS_DIR", str(file_bus))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(file_bus))
     assert cli.main(["logs", "--role", "host"]) == 1
 
 
 @pytest.mark.parametrize("role", ["subagent", "host"])
 @pytest.mark.parametrize("kind", ["missing_label", "other_label", "directory", "symlink", "parent_symlink", "ancestor_symlink"])
 def test_install_service_rejects_unsafe_plist_target(tmp_path, monkeypatch, role, kind):
-    env_key = "AGY_PLIST_PATH" if role == "host" else "SUBAGENT_PLIST_PATH"
+    env_key = "GEMINI_BUS_PLIST_PATH" if role == "host" else "SUBAGENT_PLIST_PATH"
     if kind == "parent_symlink":
         real_dir = tmp_path / "real_dir"
         real_dir.mkdir()
@@ -2195,7 +2196,7 @@ def test_setup_agent_vm_config_validation_and_toml_del_escape(tmp_path, capsys):
 
 @pytest.mark.parametrize("relative", (*SHARED_PATHS, ".config", ".config/gemini-subagent", ".codex", ".agents/skills"))
 def test_mark_install_dir_rejects_shared_and_bus_paths(tmp_path, monkeypatch, relative):
-    monkeypatch.setenv("AGY_BUS_DIR", str(tmp_path / "custom/data"))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(tmp_path / "custom/data"))
     target = tmp_path / relative
     target.mkdir(parents=True)
     before = snapshot(tmp_path)
@@ -2207,7 +2208,7 @@ def test_mark_install_dir_rejects_shared_and_bus_paths(tmp_path, monkeypatch, re
 @pytest.mark.skipif(sys.platform != "darwin", reason="APFS case and normalization aliases")
 @pytest.mark.parametrize("relative", APFS_PATHS)
 def test_mark_install_dir_rejects_apfs_aliases(tmp_path, monkeypatch, relative):
-    monkeypatch.setenv("AGY_BUS_DIR", str(tmp_path / "CAFE\u0301/data"))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(tmp_path / "CAFE\u0301/data"))
     target = tmp_path / relative
     target.mkdir(parents=True)
     with pytest.raises(ValueError, match="Unsafe installation directory"):
@@ -2451,7 +2452,7 @@ def test_status_deduplicates_task_ids_preserving_order(tmp_path, vm_config, monk
 
 
 def test_doctor_subagent_strict_passes_when_host_bus_absent(tmp_path, healthy, monkeypatch, capsys):
-    monkeypatch.setenv("AGY_BUS_DIR", str(tmp_path / "absent_bus"))
+    monkeypatch.setenv("GEMINI_BUS_DIR", str(tmp_path / "absent_bus"))
     before = snapshot(tmp_path)
     report = doctor(capsys, "--role", "subagent", "--strict")
     assert report["ok"] is True and report["ready"] is True

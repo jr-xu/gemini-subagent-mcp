@@ -2,14 +2,14 @@
 
 ## Execution and wire protocol
 
-Arch 3 runs the task-dispatch MCP server (`gemini-subagent`), daemon, Gemini.app, and shell command-execution service (`agy-bus`) inside the Tart macOS VM. The physical host Mac runs an SSH stdio proxy. The two queues have separate owners: the daemon coordinates AX and task handoffs, and the worker executes shell commands. The command-execution plane (`gemini_subagent.host`) must import neither `gemini_subagent.subagent` nor `gemini_subagent.vm_bridge`.
+Arch 3 runs the task-dispatch MCP server (`gemini-subagent`), daemon, Gemini.app, and shell command-execution service (`gemini-bus`) inside the Tart macOS VM. The physical host Mac runs an SSH stdio proxy. The two queues have separate owners: the daemon coordinates AX and task handoffs, and the worker executes shell commands. The command-execution plane (`gemini_subagent.host`) must import neither `gemini_subagent.subagent` nor `gemini_subagent.vm_bridge`.
 
 Both stdio endpoints reserve stdout for JSON-RPC. Each exposes six tools, zero resources, and no output schemas. The limits apply to the UTF-8 serialization of the MCP `ListToolsResult` with null fields omitted.
 
 | Plane | Tools | Limit |
 |---|---|---|
 | Task dispatch (`gemini-subagent`, including VM proxy) | `dispatch_subagent`, `get_subagent_status`, `read_subagent_result`, `cancel_subagent_task`, `list_subagent_tasks`, `get_subagent_health` | ≤ 5000 B |
-| Command execution (`agy-bus` wire version 2.1.0) | `run_host_command`, `get_task_status`, `read_task_output`, `cancel_task`, `list_tasks`, `get_host_info` | ≤ 4500 B |
+| Command execution (`gemini-bus` wire version 2.1.0) | `run_host_command`, `get_task_status`, `read_task_output`, `cancel_task`, `list_tasks`, `get_host_info` | ≤ 4500 B |
 
 See the [MCP reference](README.md#mcp-参考) for arguments. The package version in `pyproject.toml` must equal `gemini_subagent.__version__`. The independent command-execution wire version is defined in `host/__init__.py`.
 
@@ -28,15 +28,15 @@ See the [MCP reference](README.md#mcp-参考) for arguments. The package version
 | Setting | Contract |
 |---|---|
 | `SUBAGENT_STATE_DIR` | Defaults to `~/.local/state/gemini-subagent`. Contains `subagent.db`, `subagent_state.json`, `subagent.lock`, `ax.lock`, `ax_check.request` when requested, and `logs/`. Private directories use 0700 and private files 0600 |
-| `AGY_BUS_DIR` | Defaults to `~/.local/state/agy-bus` with `bus.db`, `host_state.json`, `worker.lock`, `logs/` |
-| `SUBAGENT_PLIST_PATH`, `AGY_PLIST_PATH`, `SUBAGENT_VM_PLIST_PATH` | Override the daemon, worker, and Tart plist paths respectively. Defaults are `~/Library/LaunchAgents/com.local.gemini-subagent.{daemon,worker,vm}.plist` |
-| `SUBAGENT_MAX_CONCURRENT_TASKS`, `AGY_MAX_WORKERS` | Daemon default 8, worker LaunchAgent template 4 (standalone worker fallback 2). Set with `install-service --max-concurrent-tasks N` and `--max-workers N` for the appropriate roles |
-| `SUBAGENT_ALLOW_DISPATCH`, `AGY_ALLOW_HOST_COMMANDS` | Independent switches for task dispatch and shell execution. Set to `0` in the relevant service environments to disable |
-| `AGY_ALLOWED_ROOTS`, `SUBAGENT_ALLOW_UNRESTRICTED_ROOTS` | Colon-separated absolute worker roots. Task dispatch rejects empty roots for shell work unless explicitly enabled with `1`. Invalid roots still fail. The MCP and daemon each evaluate their own setting |
+| `GEMINI_BUS_DIR` | Defaults to `~/.local/state/gemini-bus` with `bus.db`, `host_state.json`, `worker.lock`, `logs/` |
+| `SUBAGENT_PLIST_PATH`, `GEMINI_BUS_PLIST_PATH`, `SUBAGENT_VM_PLIST_PATH` | Override the daemon, worker, and Tart plist paths respectively. Defaults are `~/Library/LaunchAgents/com.local.gemini-subagent.{daemon,worker,vm}.plist` |
+| `SUBAGENT_MAX_CONCURRENT_TASKS`, `GEMINI_BUS_MAX_WORKERS` | Daemon default 8, worker LaunchAgent template 4 (standalone worker fallback 2). Set with `install-service --max-concurrent-tasks N` and `--max-workers N` for the appropriate roles |
+| `SUBAGENT_ALLOW_DISPATCH`, `GEMINI_BUS_ALLOW_HOST_COMMANDS` | Independent switches for task dispatch and shell execution. Set to `0` in the relevant service environments to disable |
+| `GEMINI_BUS_ALLOWED_ROOTS`, `SUBAGENT_ALLOW_UNRESTRICTED_ROOTS` | Colon-separated absolute worker roots. Task dispatch rejects empty roots for shell work unless explicitly enabled with `1`. Invalid roots still fail. The MCP and daemon each evaluate their own setting |
 | `SUBAGENT_TOOL_APPROVAL_POLICY`, `SUBAGENT_TOOL_APPROVAL_ALLOWLIST`, `SUBAGENT_MAX_AUTO_APPROVALS_PER_RUN` | Default `deny`, comma-separated exact names for `allowlist`, default cap 20 per task |
 | `SUBAGENT_DEFAULT_WAIT_SECONDS`, `SUBAGENT_MAX_WAIT_SECONDS` | 45 and 55 seconds. Default clamped to 0 through max, max to 5–165. Antigravity and Codex setup writes 120 and 150 |
-| `AGY_DEFAULT_WAIT_SECONDS`, `AGY_MAX_WAIT_SECONDS` | 15 and 17 seconds. Worker template uses `AGY_POLL_INTERVAL=0.5`, `AGY_TASK_TIMEOUT=120`, `AGY_QUEUE_TTL=300` |
-| `SUBAGENT_MCP_DB_BUSY_TIMEOUT_MS`, `AGY_MCP_DB_BUSY_TIMEOUT_MS` | Default 2000 ms per plane |
+| `GEMINI_BUS_DEFAULT_WAIT_SECONDS`, `GEMINI_BUS_MAX_WAIT_SECONDS` | 15 and 17 seconds. Worker template uses `GEMINI_BUS_POLL_INTERVAL=0.5`, `GEMINI_BUS_TASK_TIMEOUT=120`, `GEMINI_BUS_QUEUE_TTL=300` |
+| `SUBAGENT_MCP_DB_BUSY_TIMEOUT_MS`, `GEMINI_BUS_MCP_DB_BUSY_TIMEOUT_MS` | Default 2000 ms per plane |
 | `SUBAGENT_DEFAULT_MODEL` | Fallback for an omitted or empty request model |
 | `GEMINI_SUBAGENT_INSTALL_DIR`, `GEMINI_SUBAGENT_HELPER_BIN` | Managed installation and helper paths. Install discovery checks the override, installation marker, then `~/.local/share/gemini-subagent`. The daemon plist records both paths |
 
@@ -54,9 +54,9 @@ Both databases use WAL and schema v3 (`PRAGMA user_version = 3`). Writable initi
 - `get_subagent_health(cwd=...)` reports `daemon_alive`, daemon-sourced `ax`, `dispatch_allowed`, `approval_policy`, `host`, and `dual_allowlist`. Health reflects daemon liveness in `allow_fresh_conversation`. A missing DB can yield `db_ok=true` with empty counts. A non-busy read failure returns `db_ok=false` with `db_error` up to 200 characters. Busy reads can fail the call. Verify `northbound.schema_ready` via doctor.
 - `dual_allowlist.mount_dir` identifies the connected folder. Health evaluates shell readiness for the supplied directory. Doctor lists effective roots in `allowlist_intersection.effective_dispatch_roots`. Health's `pool` and optional `mount_pool` are lease diagnostics only.
 
-### Command execution queue (`agy-bus`) and cross-plane reads
+### Command execution queue (`gemini-bus`) and cross-plane reads
 
-`host/db.py` accepts a legacy agy-bus v2.1.0 schema v2 database for read-only inspection, `cancel_task`, and `unlock_workspace` when WAL, required tables, indexes, and active columns are present without upgrading it. Writable initialization upgrades to v3. Keep a single worker per bus.
+`host/db.py` accepts a schema v2 database for read-only inspection, `cancel_task`, and `unlock_workspace` when WAL, required tables, indexes, and active columns are present without upgrading it. Writable initialization upgrades to v3. Keep a single worker per bus.
 
 `subagent.db.read_host_workspace_activity(bus_dir=None, *, shell_updates_since=None, busy_timeout_ms=None)` reads the worker heartbeat and a single read-only database snapshot. It returns `state`, `active_workspaces`, `quarantined_workspaces`, `db_checked`, `degraded`, and `error`. A successful database read sets `db_checked=true` and supersedes cached quarantine. A missing database falls back to validated heartbeat entries. Invalid fallback data or other database errors set `degraded=true`. The optional busy timeout scopes the command-queue DB read.
 
@@ -79,16 +79,16 @@ When `shell_updates_since` is supplied as epoch seconds, the result also include
 
 ## Approval and recursion policy
 
-- `READONLY_AGY_BUS_TOOLS = frozenset({"get_task_status", "read_task_output", "list_tasks", "get_host_info"})`
-- `MUTATING_AGY_BUS_TOOLS = frozenset({"cancel_task", "run_host_command"})`; `AGY_BUS_HOST_TOOLS = READONLY_AGY_BUS_TOOLS | MUTATING_AGY_BUS_TOOLS`
-- `canonicalize_tool_name(raw_name: str) -> str`: rejects Unicode control/format (`Cc`/`Cf`) characters, strips ONLY `agy[-_ ]bus[:/]` or `mcp__agy[-_]bus__` prefixes (never arbitrary third-party `mcp__*__`), trims quotes/punctuation (including `「」『』` and `?？`), applies ASCII-only lowercasing, and collapses whitespace/hyphens into `_`.
+- `READONLY_GEMINI_BUS_TOOLS = frozenset({"get_task_status", "read_task_output", "list_tasks", "get_host_info"})`
+- `MUTATING_GEMINI_BUS_TOOLS = frozenset({"cancel_task", "run_host_command"})`; `GEMINI_BUS_HOST_TOOLS = READONLY_GEMINI_BUS_TOOLS | MUTATING_GEMINI_BUS_TOOLS`
+- `canonicalize_tool_name(raw_name: str) -> str`: rejects Unicode control/format (`Cc`/`Cf`) characters, strips ONLY `gemini[-_ ]bus[:/]` or `mcp__gemini[-_]bus__` prefixes (never arbitrary third-party `mcp__*__`), trims quotes/punctuation (including `「」『』` and `?？`), applies ASCII-only lowercasing, and collapses whitespace/hyphens into `_`.
 - `is_host_prefixed_tool(raw_name: str) -> bool` rejects `Cc`/`Cf` characters and recognizes the command-server prefixes above before canonicalization, including on unfamiliar tool names.
 - `get_approval_policy_config(env_map=None)` returns `policy`, `allowlist` (canonical frozenset), `raw_allowlist` (tuple of trimmed entries retaining prefixes), and `max_approvals`. Parsing rejects control characters before stripping and drops empty names and wildcard patterns. The parsed lists alone confer no approval.
-- `resolve_daemon_security_state(daemon, *, daemon_alive, env_map=None)` returns those four fields plus `allow_dispatch`. The environment must permit dispatch and a live daemon's flag must be exactly true when present. Live policy and cap override environment defaults. Unknown policies resolve to `deny` with empty lists, and `readonly_agy_bus` uses the four built-ins. For `allowlist`, an explicit live policy uses only its published entries. Pass `raw_allowlist` to request-level filtering.
-- Keep the external skill out of both Gemini skill directories. Workers strip `SUBAGENT_ALLOW_NESTED` and set `AGY_BUS_IN_HOST_COMMAND=1` and `AGY_BUS_HOST_TASK_ID` on shell children. `SUBAGENT_ALLOW_NESTED=1` bypasses recursion checks for tests only.
+- `resolve_daemon_security_state(daemon, *, daemon_alive, env_map=None)` returns those four fields plus `allow_dispatch`. The environment must permit dispatch and a live daemon's flag must be exactly true when present. Live policy and cap override environment defaults. Unknown policies resolve to `deny` with empty lists, and `readonly_gemini_bus` uses the four built-ins. For `allowlist`, an explicit live policy uses only its published entries. Pass `raw_allowlist` to request-level filtering.
+- Keep the external skill out of both Gemini skill directories. Workers strip `SUBAGENT_ALLOW_NESTED` and set `GEMINI_BUS_IN_HOST_COMMAND=1` and `GEMINI_BUS_HOST_TASK_ID` on shell children. `SUBAGENT_ALLOW_NESTED=1` bypasses recursion checks for tests only.
 - `check_recursion_guard(cwd: str | None = None, env_map: Mapping[str, str] | None = None, ancestor_commands: Iterable[str] | None = None) -> tuple[bool, str | None]`: checks both `Path.cwd()` and `cwd` (with APFS NFD+casefold `.gemini-task`), env markers, and case-insensitive `gemini.app/contents/` ancestors; returns `(blocked, reason)`.
 - `detect_recursive_skill_files(home_dir: Path | None = None) -> list[str]`: scans `~/.gemini/config/skills/` and `~/.gemini/skills/` with per-root sorted BFS budgets (including symlinked dirs/files with inode-cycle protection and 256 KiB cap) for task-dispatch subagent skills.
-- `compute_effective_approval_tools(daemon_policy: str, daemon_allowlist: Iterable[str], request_mode: str, *, host_commands: bool = True) -> tuple[frozenset[str], str]`: returns `(allowed_canonical_tools, effective_policy_label)` — strictly narrows, filters command-prefixed entries and all `AGY_BUS_HOST_TOOLS` when `host_commands=False`, never escalates.
+- `compute_effective_approval_tools(daemon_policy: str, daemon_allowlist: Iterable[str], request_mode: str, *, host_commands: bool = True) -> tuple[frozenset[str], str]`: returns `(allowed_canonical_tools, effective_policy_label)` — strictly narrows, filters command-prefixed entries and all `GEMINI_BUS_HOST_TOOLS` when `host_commands=False`, never escalates.
 - `evaluate_tool_approval(raw_tool_name: str, *, daemon_policy: str, daemon_allowlist: Iterable[str], request_mode: str, approvals_so_far: int, max_approvals: int, host_worker_alive: bool, workspace_quarantined: bool, host_commands: bool = True) -> dict`: returns `{"allowed": bool, "canonical_tool": str, "decision": "allow"|"deny", "reason": str}`.
 - `evaluate_dual_allowlist(target_cwd: str, *, connected_folders: list[str], host_state: dict | None, host_commands: bool = True, allow_unrestricted_roots: bool = False, quarantined_workspaces: object = _USE_HOST_QUARANTINE) -> dict` returns `{"ok": bool, "error": str | None, "message": str | None, "target_dir": str, "mount_dir": str | None, "matched_allowed_root": str | None, "host_commands_ready": bool}`. Omitting `quarantined_workspaces` reads the heartbeat list. Explicit `None` signals an unavailable check and prevents shell readiness.
 

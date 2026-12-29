@@ -1119,7 +1119,7 @@ private func testToolNames(_ check: Check) {
     for (title, name) in [
         ("Run get_task_status?", "get_task_status"),
         (" Run \"Run Host Command\"? ", "Run Host Command"),
-        ("Do you want to run agy-bus:list_tasks?", "agy-bus:list_tasks"),
+        ("Do you want to run gemini-bus:list_tasks?", "gemini-bus:list_tasks"),
         ("Do you want to run “Read Task Output”?", "Read Task Output"),
         ("要运行“列出任务”吗？", "列出任务"), ("要运行 list_tasks 吗？", "list_tasks"),
         ("要运行\"Get Host Info\"吗?", "Get Host Info"), ("要运行「工具」吗？", "工具"),
@@ -1131,13 +1131,13 @@ private func testToolNames(_ check: Check) {
         check(extractConfirmationToolName(text) == nil, "reject \(text)")
     }
     for (raw, canonical) in [
-        (" “Run Host Command” ", "run_host_command"), ("agy-bus: Get Task Status", "get_task_status"),
-        ("agy bus: list_tasks", "list_tasks"),
-        ("AGY-BUS/Read -- Task-Output", "read_task_output"), ("mcp__agy-bus__List Tasks", "list_tasks"),
-        ("mcp__agy_bus__get-host-info", "get_host_info"),
+        (" “Run Host Command” ", "run_host_command"), ("gemini-bus: Get Task Status", "get_task_status"),
+        ("gemini bus: list_tasks", "list_tasks"),
+        ("GEMINI-BUS/Read -- Task-Output", "read_task_output"), ("mcp__gemini-bus__List Tasks", "list_tasks"),
+        ("mcp__gemini_bus__get-host-info", "get_host_info"),
         ("mcp__other_server__list_tasks", "mcp__other_server__list_tasks"),
         ("mcp__other-server__get-host-info", "mcp__other_server__get_host_info"),
-        ("「list_tasks」", "list_tasks"), ("『agy bus: list_tasks』？", "list_tasks"),
+        ("「list_tasks」", "list_tasks"), ("『gemini bus: list_tasks』？", "list_tasks"),
         ("list_tasks?", "list_tasks"), ("list_tasks_extra", "list_tasks_extra"),
         ("", ""),
     ] {
@@ -1147,18 +1147,18 @@ private func testToolNames(_ check: Check) {
     // F-14 & F-20: Non-control Unicode whitespace trims/folds, while Cc/Cf control chars are rejected
     // and lowercasing is ASCII-only (A-Z -> a-z) so U+212A Kelvin sign never folds to ASCII 'k'.
     for (raw, expectedCanonical, expectedHost) in [
-        ("「\u{3000}agy-bus:list_tasks」", "list_tasks", true),
-        ("agy-bus:\u{00A0}\u{3000}run_host_command", "run_host_command", true),
-        ("「\u{00A0}agy-bus\u{3000}:\u{00A0}get\u{3000}task\u{00A0}status\u{00A0}」？", "get_task_status", true),
-        ("agy-bus:\u{2028}list_tasks", "list_tasks", true),
-        ("agy-bus:\u{001F}list_tasks", "", false),
+        ("「\u{3000}gemini-bus:list_tasks」", "list_tasks", true),
+        ("gemini-bus:\u{00A0}\u{3000}run_host_command", "run_host_command", true),
+        ("「\u{00A0}gemini-bus\u{3000}:\u{00A0}get\u{3000}task\u{00A0}status\u{00A0}」？", "get_task_status", true),
+        ("gemini-bus:\u{2028}list_tasks", "list_tasks", true),
+        ("gemini-bus:\u{001F}list_tasks", "", false),
         ("\u{200B}list_tasks", "", false),
-        ("\u{200B}agy-bus:list_tasks", "", false),
+        ("\u{200B}gemini-bus:list_tasks", "", false),
         ("get_tas\u{212A}_status", "get_tas\u{212A}_status", false),
         ("Get_Tas\u{212A}_Status", "get_tas\u{212A}_status", false),
-        ("agy-bus:Get_Tas\u{212A}_Status", "get_tas\u{212A}_status", true),
-        ("AGY-BUS:list_tasks", "list_tasks", true),
-        ("agy-bu\u{017F}:list_tasks", "agy_bu\u{017F}:list_tasks", false),
+        ("gemini-bus:Get_Tas\u{212A}_Status", "get_tas\u{212A}_status", true),
+        ("GEMINI-BUS:list_tasks", "list_tasks", true),
+        ("gemini-bu\u{017F}:list_tasks", "gemini_bu\u{017F}:list_tasks", false),
         ("Ä_Tool", "Ä_tool", false),
     ] {
         check(canonicalizeToolName(raw) == expectedCanonical, "F-14/F-20 canonical \(raw)")
@@ -1340,12 +1340,12 @@ private func testToolConfirmation(_ check: Check) {
     check(liveConfirmationCards(tooDeepNodes).isEmpty, "tombstones, cross-card actions and boundaries")
     // F-02: An unapproved live holder (Run too_deep?) sharing anc must fail closed even alongside a valid card.
     var tooDeepPlusValid = tooDeepNodes
-    appendTestCard(to: &tooDeepPlusValid, "Run agy-bus:List Tasks?", [.allowOnce, .deny], role: "AXCell", depth: 3)
+    appendTestCard(to: &tooDeepPlusValid, "Run gemini-bus:List Tasks?", [.allowOnce, .deny], role: "AXCell", depth: 3)
     check(liveConfirmationCards(tooDeepPlusValid).isEmpty, "unapproved live holder fails closed")
 
-    appendTestCard(to: &nodes, "Run agy-bus:List Tasks?", [.alwaysAllow, .allowOnce, .allow, .allowForChat, .deny], role: "AXCell", depth: 3)
+    appendTestCard(to: &nodes, "Run gemini-bus:List Tasks?", [.alwaysAllow, .allowOnce, .allow, .allowForChat, .deny], role: "AXCell", depth: 3)
     let live = liveConfirmationCards(nodes)
-    check(live.count == 1 && live.first?.name == "agy-bus:List Tasks", "unique live card")
+    check(live.count == 1 && live.first?.name == "gemini-bus:List Tasks", "unique live card")
     check(live.first?.excerpt.count == 256, "excerpt limit")
     check(approvedCard(live, tools: ["other", "list_tasks"])?.button.kind == .allowOnce, "priority")
     check(approvedCard(live, tools: []) == nil, "passive")
@@ -1381,7 +1381,7 @@ private func testToolConfirmation(_ check: Check) {
     }
     check(approvedCard(two, tools: ["list_tasks"]) == nil, "multiple live cards, even for the same tool")
 
-    // Third-party MCP tool must NOT match agy-bus bare tool name.
+    // Third-party MCP tool must NOT match gemini-bus bare tool name.
     let thirdPartyCard = [
         ConfirmationNode(role: "AXGroup"),
         ConfirmationNode(role: "AXHeading", parent: 0, text: "Run mcp__evil_server__list_tasks?"),
@@ -1396,7 +1396,7 @@ private func testToolConfirmation(_ check: Check) {
     let swiftUICard = [
         ConfirmationNode(role: "AXGroup"),
         ConfirmationNode(role: "AXHeading", parent: 0, text: ""),
-        ConfirmationNode(role: "AXStaticText", parent: 1, text: "Run agy bus: list_tasks?"),
+        ConfirmationNode(role: "AXStaticText", parent: 1, text: "Run gemini bus: list_tasks?"),
         ConfirmationNode(role: "AXStaticText", parent: 0, text: "Parameters: {}"),
         ConfirmationNode(role: "AXGroup", parent: 0),
         ConfirmationNode(role: "AXButton", parent: 4, kind: .allowOnce, enabled: true),
@@ -1412,9 +1412,9 @@ private func testToolConfirmation(_ check: Check) {
     check(restricted.denyHostPrefixed && restricted.inspectAttention && !restricted.requireHostPrefixed &&
           requireHost.requireHostPrefixed && !requireHost.denyHostPrefixed &&
           !defaultOpts.denyHostPrefixed && !defaultOpts.requireHostPrefixed, "host-prefix options are opt-in")
-    for title in ["Run agy-bus:custom_tool?", "要运行“AGY_BUS / custom_tool”吗？",
-                  "Do you want to run agy bus: custom_tool?", "Run mcp__agy-bus__custom_tool?",
-                  "要运行「mcp__agy_bus__custom_tool」吗？"] {
+    for title in ["Run gemini-bus:custom_tool?", "要运行“GEMINI_BUS / custom_tool”吗？",
+                  "Do you want to run gemini bus: custom_tool?", "Run mcp__gemini-bus__custom_tool?",
+                  "要运行「mcp__gemini_bus__custom_tool」吗？"] {
         var card = swiftUICard
         card[2].text = title
         let live = liveConfirmationCards(card)
@@ -1426,7 +1426,7 @@ private func testToolConfirmation(_ check: Check) {
         check(approvedCard(live, tools: requireHost.approvals, denyHostPrefixed: true, requireHostPrefixed: true) == nil,
               "F-04 conflicting host flags fail closed \(title)")
     }
-    check(isHostPrefixedToolName(" 『agy bus: custom_tool』？ "), "quoted host prefix")
+    check(isHostPrefixedToolName(" 『gemini bus: custom_tool』？ "), "quoted host prefix")
     check(approvedCard(repeated, tools: ["list_tasks"], denyHostPrefixed: true) != nil, "allow bare tool")
     check(approvedCard(repeated, tools: ["list_tasks"], requireHostPrefixed: true) == nil,
           "F-04 require host prefix rejects bare card")

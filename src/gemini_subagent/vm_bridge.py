@@ -397,7 +397,7 @@ _TEXT_LIST_KEYS = {"issues", "hints"}
 _PATH_LIST_KEYS = {
     "connected_folders",
     "allowed_roots",
-    "agy_allowed_roots",
+    "gemini_bus_allowed_roots",
     "effective_dispatch_roots",
     "connected_only",
     "allowed_only",
