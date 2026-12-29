@@ -1985,6 +1985,29 @@ private func testCheckUIReadiness(_ check: Check) {
     check(hasDifferentSelectedConversation(rows, expectedConvId: rows[0].id) &&
           !hasDifferentSelectedConversation(rows, expectedConvId: rows[1].id) && failures == axReadFailures,
           "selection drift uses both true and false inline states")
+    let marks = buildCheckLandmarks(
+        sidebarFound: true, sidebarRowCount: 4, newChatFound: true, inputFieldFound: true,
+        sendButtonFound: false, stopButtonFound: true, modePickerFound: true, modelPickerFound: false,
+        folderChipFound: true, confirmationCardCount: 2
+    )
+    check(marks.count == 9, "check landmarks reports all 9 controls")
+    check(marks["sidebar_list"] == LandmarkStatus(found: true, count: 4), "sidebar_list landmark count")
+    check(marks["send_button"] == LandmarkStatus(found: false, count: 0), "missing landmark reports count 0")
+    check(marks["stop_button"] == LandmarkStatus(found: true, count: 1), "present button reports count 1")
+    check(marks["confirmation_card"] == LandmarkStatus(found: true, count: 2), "confirmation_card landmark count")
+    let clamped = buildCheckLandmarks(
+        sidebarFound: false, sidebarRowCount: -3, newChatFound: false, inputFieldFound: false,
+        sendButtonFound: false, stopButtonFound: false, modePickerFound: false, modelPickerFound: false,
+        folderChipFound: false, confirmationCardCount: -1
+    )
+    check(clamped["sidebar_list"] == LandmarkStatus(found: false, count: 0) &&
+          clamped["confirmation_card"] == LandmarkStatus(found: false, count: 0),
+          "negative landmark counts clamp to zero")
+    let encoder = JSONEncoder()
+    let withoutMarks = try? String(data: encoder.encode(JSONResult(ok: true, code: 0)), encoding: .utf8)
+    let withMarks = try? String(data: encoder.encode(JSONResult(ok: true, code: 0, landmarks: marks)), encoding: .utf8)
+    check(withoutMarks != nil && !withoutMarks!.contains("landmarks"), "nil landmarks omitted from JSON")
+    check(withMarks != nil && withMarks!.contains("\"sidebar_list\""), "populated landmarks serialized to JSON")
 }
 
 func selfTestToolConfirmation() -> JSONResult {

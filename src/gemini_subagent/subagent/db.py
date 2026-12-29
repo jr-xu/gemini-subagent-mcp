@@ -12,7 +12,8 @@ import sqlite3
 import stat
 import sys
 import tempfile
-from collections.abc import Callable, Iterable, Iterator
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -55,6 +56,10 @@ VALID_STATUSES = ("pending", "dispatching", "running", *TERMINAL_STATUSES)
 EMPTY_POOL = {"idle": 0, "available": 0, "reserved": 0, "busy": 0, "unhealthy": 0}
 MAX_PROMPT_BYTES = 256 * 1024
 MAX_TASK_LOG_BYTES = 1024 * 1024
+MAX_RESULT_BYTES = 2 * 1024 * 1024
+_DONE_TRIM = "`*_ \t\r"
+ResultSignature = tuple[int, int, int]
+ResultCheck = tuple[bool, str, ResultSignature | None]
 _DB_FILES_LOCK = Lock()
 _BUSY_MS = ContextVar("subagent_db_busy_timeout_ms", default=10_000)
 StateDir = str | Path | None
@@ -213,12 +218,82 @@ def append_task_log(
     return path
 
 
-def safe_read_task_result(project_dir: Path, task_id: str, *, max_bytes: int = 2 * 1024 * 1024) -> tuple[bytes, bool]:
+def safe_read_task_result(project_dir: Path, task_id: str, *, max_bytes: int = MAX_RESULT_BYTES) -> tuple[bytes, bool]:
     if not isinstance(task_id, str) or not SUBAGENT_TASK_ID_RE.fullmatch(task_id):
         raise ValueError("Invalid subagent task_id")
     # _open_regular checks both task directories with O_DIRECTORY | O_NOFOLLOW.
     path = Path(project_dir) / ".gemini-task" / task_id / "result.md"
     return safe_read_regular_file(path, max_bytes=max_bytes)
+
+
+def _done_start(text: str) -> int | None:
+    text = text.rstrip()
+    start = max(text.rfind("\n"), text.rfind("\r")) + 1
+    return start if text[start:].strip(_DONE_TRIM) == "DONE" else None
+
+
+def check_result_done(project_dir: Path, task_id: str, *, previous: ResultCheck | None = None) -> ResultCheck:
+    """Inspect only a changed tail. Return the pinned file signature for cross-tick stability."""
+    if not isinstance(task_id, str) or not SUBAGENT_TASK_ID_RE.fullmatch(task_id):
+        return False, "Cannot read result.md: Invalid subagent task_id", None
+    project = Path(project_dir)
+    task_rel = Path(".gemini-task") / task_id
+    try:
+        with _directory_fd(project) as project_fd, _directory_fd(task_rel, dir_fd=project_fd) as directory:
+            fd = os.open("result.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 or info.st_uid != os.geteuid():
+                    raise OSError("Refusing linked, non-regular or foreign result.md")
+                if info.st_size > MAX_RESULT_BYTES:
+                    return False, "result.md exceeds the safe read limit", None
+                signature = info.st_ino, info.st_size, info.st_mtime_ns
+                if previous and previous[2] == signature:
+                    return previous
+                start = max(0, info.st_size - 4096)
+                os.lseek(fd, start, os.SEEK_SET)
+                data = os.read(fd, info.st_size - start)
+                if len(data) != info.st_size - start:
+                    return False, "result.md is still changing", None
+            finally:
+                os.close(fd)
+    except FileNotFoundError:
+        return False, "result.md not found", None
+    except (OSError, ValueError) as exc:
+        return False, f"Cannot read result.md: {exc}", None
+    marker = _done_start(data.decode("utf-8", errors="replace"))
+    # A truncated first line might only end in DONE. Require a visible line boundary.
+    if marker is None or (start and not marker):
+        return False, "result.md is incomplete", signature
+    return True, "DONE", signature
+
+
+def check_result_done_stable(
+    project_dir: Path,
+    task_id: str,
+    *,
+    settle_seconds: float = 0.3,
+) -> ResultCheck:
+    """Confirm result.md ends with DONE and keeps an unchanged file signature across a settle window."""
+    first = check_result_done(project_dir, task_id)
+    if not first[0] or first[2] is None:
+        return first
+    if settle_seconds > 0:
+        time.sleep(settle_seconds)
+    second = check_result_done(project_dir, task_id)
+    if not second[0] or second[2] != first[2]:
+        return False, "result.md is still changing", second[2]
+    return second
+
+
+def is_reconcilable_terminal_task(task: Mapping[str, Any] | None) -> bool:
+    """Only non-cancelled timed_out, interrupted, or continue-limit-exhausted tasks may reconcile late DONE."""
+    if not task or task.get("cancel_requested"):
+        return False
+    status = task.get("status")
+    if status in ("timed_out", "interrupted"):
+        return True
+    return status == "failed" and task.get("exit_code") == 16
 
 
 def write_daemon_state(payload: dict, state_dir: StateDir = None) -> Path:
@@ -1100,6 +1175,79 @@ def complete_subagent_task(
             release = mark_pool_entry_unhealthy if mark_unhealthy else release_pool_entry
             release(row["conv_id"], task_id=task_id, conn=conn)
         return _task(row) if row else None
+
+
+def reconcile_subagent_task_done(
+    task_id: str,
+    *,
+    result_path: str | None = None,
+    state_dir: StateDir = None,
+) -> dict | None:
+    """Promote an eligible non-cancelled terminal task to done after verifying a late stable DONE result."""
+    if not isinstance(task_id, str) or not SUBAGENT_TASK_ID_RE.fullmatch(task_id):
+        raise ValueError("Invalid subagent task_id")
+    if _regular_info(get_db_path(state_dir)) is None:
+        return None
+    old_status: str | None = None
+    updated: dict | None = None
+    with _transaction(state_dir) as conn:
+        prior = conn.execute(
+            "SELECT status, exit_code, cancel_requested FROM subagent_tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+        if not prior or not is_reconcilable_terminal_task(dict(prior)):
+            return None
+        old_status = prior["status"]
+        now = utc_now_iso()
+        row = conn.execute(
+            """UPDATE subagent_tasks
+                  SET status='done', exit_code=0, error=NULL, app_state='done',
+                      result_path=COALESCE(?, result_path),
+                      finished_at=COALESCE(finished_at, ?), updated_at=?
+                WHERE id=? AND cancel_requested=0
+                  AND (status IN ('timed_out', 'interrupted') OR (status='failed' AND exit_code=16))
+            RETURNING *""",
+            (result_path, now, now, task_id),
+        ).fetchone()
+        if not row:
+            return None
+        if row["conv_id"]:
+            release_pool_entry(row["conv_id"], task_id=task_id, conn=conn)
+        updated = _task(row)
+    try:
+        append_task_log(
+            task_id,
+            "reconciled_done",
+            f"Reconciled late DONE result from {old_status}",
+            data={"reconciled_from": old_status},
+            state_dir=state_dir,
+        )
+    except (OSError, ValueError):
+        pass
+    return updated
+
+
+def maybe_reconcile_subagent_task(
+    task: dict | None,
+    *,
+    state_dir: StateDir = None,
+    settle_seconds: float = 0.3,
+) -> tuple[dict | None, bool]:
+    """Check and promote an eligible terminal task when a stable DONE result.md appeared after timeout/stop."""
+    if not is_reconcilable_terminal_task(task):
+        return task, False
+    tid = task.get("id")
+    cwd = task.get("cwd")
+    if not isinstance(tid, str) or not isinstance(cwd, str) or not cwd:
+        return task, False
+    done, _, _ = check_result_done_stable(Path(cwd), tid, settle_seconds=settle_seconds)
+    if not done:
+        return task, False
+    result_path = str(Path(cwd) / ".gemini-task" / tid / "result.md")
+    updated = reconcile_subagent_task_done(tid, result_path=result_path, state_dir=state_dir)
+    if updated is None:
+        return task, False
+    return updated, True
 
 
 def request_cancel_subagent_task(task_id: str, state_dir: StateDir = None) -> dict:

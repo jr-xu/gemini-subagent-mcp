@@ -890,7 +890,7 @@ def _gemini(info, daemon, daemon_alive, enabled, *, helper_override: str = ""):
             usable = ax_error is None
     folders = check.get("connected_folders")
     active_alias = check.get("active_user_alias")
-    return {
+    result = {
         "installed": check.get("gemini_installed", check.get("installed", APP.is_dir())),
         "version": check.get("gemini_version", check.get("version", _gemini_version())),
         "running": check.get("gemini_running", check.get("running")),
@@ -911,7 +911,10 @@ def _gemini(info, daemon, daemon_alive, enabled, *, helper_override: str = ""):
         "ax_check_source": "daemon_state",
         "ax_check_at": check.get("checked_at"),
         "ax_check_error": ax_error,
-    }, bool(usable)
+    }
+    if isinstance(check.get("landmarks"), dict) and check["landmarks"]:
+        result["landmarks"] = check["landmarks"]
+    return result, bool(usable)
 
 
 def _intersection(folders, state, quarantined, *, allow_unrestricted_roots=False):
@@ -1306,6 +1309,17 @@ def _status_snapshot(role, args):
             limit = args.limit if north else min(args.limit, 200)
             query += "WHERE (? IS NULL OR cwd = ?) ORDER BY created_at DESC, rowid DESC LIMIT ?"
             snapshot["tasks"] = [dict(row) for row in conn.execute(query, (cwd, cwd, limit))]
+    if north and getattr(args, "reconcile", False):
+        reconciled_rows = []
+        for row in snapshot["tasks"]:
+            if sub_db.is_reconcilable_terminal_task(row):
+                full = sub_db.get_subagent_task(row["id"])
+                updated, reconciled = sub_db.maybe_reconcile_subagent_task(full)
+                if reconciled and updated is not None:
+                    row = {key: updated.get(key) for key in _SUBAGENT_FIELDS}
+                    row["reconciled"] = True
+            reconciled_rows.append(row)
+        snapshot["tasks"] = reconciled_rows
     return snapshot
 
 
@@ -1413,6 +1427,8 @@ def _vm_operation(args):
             argv.extend(["--cwd", cwd])
         if args.json:
             argv.append("--json")
+        if getattr(args, "reconcile", False):
+            argv.append("--reconcile")
         for task_id in _validated_task_ids(args.role, args.task_ids):
             argv.extend(["--task-id", task_id])
     elif args.command == "logs" and args.task_id is not None:
@@ -1436,12 +1452,19 @@ def _vm_operation(args):
 
 def _poll_tasks(ids, config, mounts, remaining):
     if config is None:
-        return {
-            task_id: {key: task.get(key) for key in _SUBAGENT_FIELDS}
-            for task_id in ids if (task := sub_db.get_subagent_task(task_id)) is not None
-        }
+        tasks = {}
+        for task_id in ids:
+            task = sub_db.get_subagent_task(task_id)
+            if task is None:
+                continue
+            task, reconciled = sub_db.maybe_reconcile_subagent_task(task)
+            row = {key: task.get(key) for key in _SUBAGENT_FIELDS}
+            if reconciled:
+                row["reconciled"] = True
+            tasks[task_id] = row
+        return tasks
 
-    argv = ["status", "--role", "subagent", "--json"]
+    argv = ["status", "--role", "subagent", "--json", "--reconcile"]
     for task_id in ids:
         argv.extend(["--task-id", task_id])
     # Retain the bridge's normal SSH timeout unless the wait budget is shorter.
@@ -1609,6 +1632,7 @@ def main(argv=None):
     status.add_argument("--cwd", type=Path)
     status.add_argument("--limit", type=_positive, default=10)
     status.add_argument("--task-id", dest="task_ids", action="append", metavar="ID", help="Look up a task (repeatable)")
+    status.add_argument("--reconcile", action="store_true", help="Reconcile late DONE results for eligible terminal tasks")
     wait = commands.add_parser("wait", help="Wait for subagent tasks to reach terminal states")
     wait.add_argument("task_ids", nargs="+", metavar="TASK_ID")
     wait.add_argument("--any", action="store_true", help="Return as soon as any task reaches a terminal state")

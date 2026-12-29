@@ -1488,7 +1488,7 @@ def test_wait_vm_retry_batch_and_translate(vm_config, monkeypatch, wait_clock, c
     ])
     monkeypatch.setattr(vm_bridge, "run_remote_cli", remote)
     assert cli.main(["wait", "--vm-config", "~/vm.json", "--json", first, second, first]) == 0
-    expected = ["status", "--role", "subagent", "--json", "--task-id", first, "--task-id", second]
+    expected = ["status", "--role", "subagent", "--json", "--reconcile", "--task-id", first, "--task-id", second]
     assert remote.call_count == 5
     assert all(call.args == (vm_config, expected) for call in remote.call_args_list)
     output = capsys.readouterr()
@@ -2459,3 +2459,60 @@ def test_doctor_subagent_strict_passes_when_host_bus_absent(tmp_path, healthy, m
     assert report["issues"] == []
     assert report["southbound_host"]["quarantined_workspaces"] == []
     assert snapshot(tmp_path) == before
+
+
+def test_wait_reconciles_late_done_while_readonly_status_and_doctor_do_not(tmp_path, healthy, wait_clock, monkeypatch, capsys):
+    monkeypatch.setattr(db.time, "sleep", lambda _: None)
+    project = healthy
+    tid = db.enqueue_subagent_task("late done", str(project))[0]["id"]
+    db.complete_subagent_task(tid, "timed_out", exit_code=124, error="timeout")
+    cancelled_id = db.enqueue_subagent_task("cancelled", str(project))[0]["id"]
+    db.request_cancel_subagent_task(cancelled_id)
+    for task_id in (tid, cancelled_id):
+        p = project / ".gemini-task" / task_id / "result.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("complete output\nDONE\n", encoding="utf-8")
+
+    # Plain status and doctor --read-only never reconcile or mutate the DB.
+    assert cli.main(["status", "--role", "subagent", "--json", "--task-id", tid]) == 0
+    assert json.loads(capsys.readouterr().out)["tasks"][0]["status"] == "timed_out"
+    doctor(capsys, "--role", "subagent", "--read-only")
+    assert db.get_subagent_task(tid)["status"] == "timed_out"
+
+    # Local wait reconciles timed_out with stable DONE, while keeping cancelled untouched.
+    assert cli.main(["wait", "--json", tid, cancelled_id]) == 0
+    wait_out = json.loads(capsys.readouterr().out)
+    assert wait_out["ok"] is True
+    assert wait_out["tasks"][tid]["status"] == "done" and wait_out["tasks"][tid].get("reconciled") is True
+    assert wait_out["tasks"][cancelled_id]["status"] == "cancelled" and "reconciled" not in wait_out["tasks"][cancelled_id]
+    assert db.get_subagent_task(tid)["status"] == "done"
+
+
+def test_doctor_and_vm_doctor_expose_landmarks_without_changing_readiness(tmp_path, healthy, vm_config, monkeypatch, capsys):
+    marks = {"sidebar_list": {"found": True, "count": 3}, "input_field": {"found": True, "count": 1}}
+    state = db.read_daemon_state() or {}
+    ax_check = dict(state.get("ax_check") or {})
+    ax_check["landmarks"] = marks
+    db.write_daemon_state({**state, "ax_check": ax_check})
+
+    rep = doctor(capsys, "--role", "subagent", "--strict")
+    assert rep["ok"] is True and rep["ready"] is True
+    assert rep["gemini_app"]["landmarks"] == marks
+
+    mount = vm_config.mounts[0]
+    guest = {
+        "ok": True,
+        "ready": True,
+        "allowlist_intersection": {"effective_dispatch_roots": [mount.guest_path]},
+        "gemini_app": {"connected_folders": [mount.guest_path], "landmarks": marks},
+    }
+    monkeypatch.setattr(vm_bridge, "resolve_vm_ip", lambda config: "192.0.2.1")
+    monkeypatch.setattr(
+        vm_bridge,
+        "run_remote_cli",
+        Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(guest), "")),
+    )
+    assert cli.main(["vm-doctor", "--config", "~/vm.json", "--strict", "--json"]) == 0
+    vm_rep = json.loads(capsys.readouterr().out)
+    assert vm_rep["ok"] is True and vm_rep["ready"] is True
+    assert vm_rep["guest_doctor"]["gemini_app"]["landmarks"] == marks

@@ -13,10 +13,17 @@ from gemini_subagent.mcp_common import _directory_fd, relative_to_parent
 
 from . import db
 
-_DONE_TRIM = "`*_ \t\r"
-MAX_RESULT_BYTES = 2 * 1024 * 1024
-ResultSignature = tuple[int, int, int]
-ResultCheck = tuple[bool, str, ResultSignature | None]
+_DONE_TRIM = db._DONE_TRIM
+MAX_RESULT_BYTES = db.MAX_RESULT_BYTES
+ResultSignature = db.ResultSignature
+ResultCheck = db.ResultCheck
+_done_start = db._done_start
+check_result_done = db.check_result_done
+check_result_done_stable = db.check_result_done_stable
+_GIT_META_MAX_BYTES = 4096
+_GIT_EXCLUDE_MAX_BYTES = 256 * 1024
+_GIT_EXCLUDE_ENTRY = ".gemini-task/"
+_GIT_EXCLUDE_MATCHES = frozenset({".gemini-task", ".gemini-task/", "/.gemini-task", "/.gemini-task/"})
 
 
 @contextmanager
@@ -41,7 +48,133 @@ def _write_file(directory: int, name: str, text: str) -> None:
         stream.write(text)
 
 
-def prepare_task_dir(project_dir: Path, task_id: str, prompt_text: str) -> tuple[Path, Path, Path]:
+def _read_small_git_file(directory_fd: int, name: str) -> str | None:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.geteuid()
+            or info.st_size > _GIT_META_MAX_BYTES
+        ):
+            return None
+        return os.read(fd, _GIT_META_MAX_BYTES + 1).decode("utf-8", errors="strict")
+    finally:
+        os.close(fd)
+
+
+def _is_owned_dir_within(path: Path, bound: Path | None) -> bool:
+    if bound is not None and relative_to_parent(path, bound) is None:
+        return False
+    info = os.lstat(path)
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+
+
+def _find_git_dir(project_dir: Path, *, bound: Path | None) -> Path | None:
+    cur = project_dir.resolve()
+    while bound is None or relative_to_parent(cur, bound) is not None:
+        dot_git = cur / ".git"
+        try:
+            info = os.lstat(dot_git)
+        except FileNotFoundError:
+            if cur.parent == cur:
+                return None
+            cur = cur.parent
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            return None
+        if stat.S_ISDIR(info.st_mode):
+            return dot_git.resolve() if info.st_uid == os.geteuid() else None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        with _directory_fd(cur) as cur_fd:
+            text = _read_small_git_file(cur_fd, ".git")
+        first_line = text.splitlines()[0].strip() if text else ""
+        if not first_line.startswith("gitdir:"):
+            return None
+        raw_target = first_line[len("gitdir:") :].strip()
+        if not raw_target or "\0" in raw_target:
+            return None
+        candidate = Path(raw_target) if os.path.isabs(raw_target) else (cur / raw_target)
+        return candidate.resolve()
+    return None
+
+
+def _resolve_git_common_dir(project_dir: Path, *, bound: Path | None) -> Path | None:
+    git_dir = _find_git_dir(project_dir, bound=bound)
+    if git_dir is None or not _is_owned_dir_within(git_dir, bound):
+        return None
+    common_dir = git_dir
+    with _directory_fd(git_dir) as git_fd:
+        try:
+            common_info = os.lstat("commondir", dir_fd=git_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(common_info.st_mode) or not stat.S_ISREG(common_info.st_mode):
+                return None
+            raw_common = _read_small_git_file(git_fd, "commondir")
+            rel_or_abs = raw_common.strip() if raw_common else ""
+            if not rel_or_abs or "\0" in rel_or_abs:
+                return None
+            candidate = Path(rel_or_abs) if os.path.isabs(rel_or_abs) else (git_dir / rel_or_abs)
+            common_dir = candidate.resolve()
+
+    if not _is_owned_dir_within(common_dir, bound):
+        return None
+    # Confirm this is a genuine Git metadata directory before touching info/exclude.
+    for head_dir in (git_dir, common_dir):
+        try:
+            head_stat = os.lstat(head_dir / "HEAD")
+        except OSError:
+            continue
+        if stat.S_ISREG(head_stat.st_mode) and not stat.S_ISLNK(head_stat.st_mode):
+            return common_dir
+    return None
+
+
+def _ensure_git_exclude(project_dir: Path, *, mount_dir: Path | str | None = None) -> bool:
+    """Best-effort add `.gemini-task/` to local `.git/info/exclude` without modifying `.gitignore`."""
+    try:
+        bound = Path(mount_dir).resolve() if mount_dir is not None else None
+        common_dir = _resolve_git_common_dir(project_dir, bound=bound)
+        if common_dir is None:
+            return False
+        with _directory_fd(common_dir) as common_fd, _directory_fd(Path("info"), create=True, dir_fd=common_fd) as info_fd:
+            fd = os.open("exclude", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644, dir_fd=info_fd)
+            try:
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or info.st_uid != os.geteuid()
+                    or info.st_size > _GIT_EXCLUDE_MAX_BYTES
+                ):
+                    return False
+                data = os.read(fd, _GIT_EXCLUDE_MAX_BYTES + 1)
+                if len(data) > _GIT_EXCLUDE_MAX_BYTES:
+                    return False
+                text = data.decode("utf-8", errors="replace")
+                if any(line.strip() in _GIT_EXCLUDE_MATCHES for line in text.splitlines()):
+                    return False
+                addition = f"{_GIT_EXCLUDE_ENTRY}\n" if (not text or text.endswith("\n")) else f"\n{_GIT_EXCLUDE_ENTRY}\n"
+                os.lseek(fd, 0, os.SEEK_END)
+                os.write(fd, addition.encode("utf-8"))
+                return True
+            finally:
+                os.close(fd)
+    except (OSError, ValueError):
+        return False
+
+
+def prepare_task_dir(
+    project_dir: Path,
+    task_id: str,
+    prompt_text: str,
+    *,
+    mount_dir: Path | str | None = None,
+) -> tuple[Path, Path, Path]:
     if not isinstance(task_id, str) or not db.SUBAGENT_TASK_ID_RE.fullmatch(task_id):
         raise ValueError("Invalid subagent task_id")
     task_dir = project_dir / ".gemini-task" / task_id
@@ -55,6 +188,7 @@ def prepare_task_dir(project_dir: Path, task_id: str, prompt_text: str) -> tuple
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
                 raise OSError("Refusing linked, non-regular or foreign result.md")
         _write_file(directory, "brief.md", prompt_text)
+    _ensure_git_exclude(project_dir, mount_dir=mount_dir)
     return task_dir, task_dir / "brief.md", task_dir / "result.md"
 
 
@@ -62,47 +196,6 @@ def touch_alive_file(task_dir: Path) -> Path:
     with _task_directory(task_dir) as directory:
         _write_file(directory, ".alive", f"{time.time():.3f}\n")
     return task_dir / ".alive"
-
-
-def _done_start(text: str) -> int | None:
-    text = text.rstrip()
-    start = max(text.rfind("\n"), text.rfind("\r")) + 1
-    return start if text[start:].strip(_DONE_TRIM) == "DONE" else None
-
-
-def check_result_done(project_dir: Path, task_id: str, *, previous: ResultCheck | None = None) -> ResultCheck:
-    """Inspect only a changed tail. Return the pinned file signature for cross-tick stability."""
-    if not isinstance(task_id, str) or not db.SUBAGENT_TASK_ID_RE.fullmatch(task_id):
-        return False, "Cannot read result.md: Invalid subagent task_id", None
-    task_dir = Path(project_dir) / ".gemini-task" / task_id
-    try:
-        with _task_directory(task_dir) as directory:
-            fd = os.open("result.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 or info.st_uid != os.geteuid():
-                    raise OSError("Refusing linked, non-regular or foreign result.md")
-                if info.st_size > MAX_RESULT_BYTES:
-                    return False, "result.md exceeds the safe read limit", None
-                signature = info.st_ino, info.st_size, info.st_mtime_ns
-                if previous and previous[2] == signature:
-                    return previous
-                start = max(0, info.st_size - 4096)
-                os.lseek(fd, start, os.SEEK_SET)
-                data = os.read(fd, info.st_size - start)
-                if len(data) != info.st_size - start:
-                    return False, "result.md is still changing", None
-            finally:
-                os.close(fd)
-    except FileNotFoundError:
-        return False, "result.md not found", None
-    except (OSError, ValueError) as exc:
-        return False, f"Cannot read result.md: {exc}", None
-    marker = _done_start(data.decode("utf-8", errors="replace"))
-    # A truncated first line might only end in DONE. Require a visible line boundary.
-    if marker is None or (start and not marker):
-        return False, "result.md is incomplete", signature
-    return True, "DONE", signature
 
 
 def _prompt(project_dir: Path, mount_dir: str, task_id: str, instruction: str, host_commands_ready: bool) -> str:

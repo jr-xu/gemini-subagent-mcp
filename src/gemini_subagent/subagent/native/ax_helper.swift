@@ -82,6 +82,12 @@ struct JSONResult: Codable {
     var main_window_ready: Bool?
     var sidebar_ready: Bool?
     var ui_warning: String?
+    var landmarks: [String: LandmarkStatus]?
+}
+
+struct LandmarkStatus: Codable, Equatable {
+    let found: Bool
+    let count: Int
 }
 
 private var displayAssertion: IOPMAssertionID = 0
@@ -3598,6 +3604,50 @@ func classifyCheckUIWarning(
     return nil
 }
 
+func buildCheckLandmarks(
+    sidebarFound: Bool,
+    sidebarRowCount: Int,
+    newChatFound: Bool,
+    inputFieldFound: Bool,
+    sendButtonFound: Bool,
+    stopButtonFound: Bool,
+    modePickerFound: Bool,
+    modelPickerFound: Bool,
+    folderChipFound: Bool,
+    confirmationCardCount: Int
+) -> [String: LandmarkStatus] {
+    return [
+        "sidebar_list": LandmarkStatus(found: sidebarFound, count: max(0, sidebarRowCount)),
+        "new_chat_button": LandmarkStatus(found: newChatFound, count: newChatFound ? 1 : 0),
+        "input_field": LandmarkStatus(found: inputFieldFound, count: inputFieldFound ? 1 : 0),
+        "send_button": LandmarkStatus(found: sendButtonFound, count: sendButtonFound ? 1 : 0),
+        "stop_button": LandmarkStatus(found: stopButtonFound, count: stopButtonFound ? 1 : 0),
+        "mode_picker": LandmarkStatus(found: modePickerFound, count: modePickerFound ? 1 : 0),
+        "model_picker": LandmarkStatus(found: modelPickerFound, count: modelPickerFound ? 1 : 0),
+        "folder_chip": LandmarkStatus(found: folderChipFound, count: folderChipFound ? 1 : 0),
+        "confirmation_card": LandmarkStatus(found: confirmationCardCount > 0, count: max(0, confirmationCardCount)),
+    ]
+}
+
+private func collectCheckLandmarks(
+    _ mw: AXUIElement,
+    sidebar: (rows: [SidebarConvItem], selected: Set<String>)?
+) -> [String: LandmarkStatus] {
+    let cards = pendingCards(in: mw) ?? []
+    return buildCheckLandmarks(
+        sidebarFound: sidebar != nil,
+        sidebarRowCount: sidebar?.rows.count ?? 0,
+        newChatFound: findNewChatButton(mw) != nil,
+        inputFieldFound: findComposerTextArea(mw) != nil,
+        sendButtonFound: findSendButton(mw) != nil,
+        stopButtonFound: findStopButton(mw).match != nil,
+        modePickerFound: findTaskModeButton(mw) != nil,
+        modelPickerFound: findModelSelectorButton(mw) != nil,
+        folderChipFound: findRemoveFolderButton(mw).match != nil || findFolderButton(mw) != nil,
+        confirmationCardCount: cards.count
+    )
+}
+
 private func attemptSafeDispatchUIHeal(_ axApp: AXUIElement) {
     guard !axApiDisabled else { return }
     let mw = getMainWindow(axApp) ?? ensureMainWindow(axApp)
@@ -3857,6 +3907,7 @@ func runAXCommand(_ options: Options) -> JSONResult {
             let windowReady = mw != nil
             let hasSheet = mw.map { !windowSheetChildren($0).isEmpty } ?? false
             let sidebarReady = sidebar != nil
+            let landmarks = !axApiDisabled ? mw.map { collectCheckLandmarks($0, sidebar: sidebar?.state) } : nil
             if axApiDisabled {
                 return failure(diagnostic, 10, "Gemini 辅助功能接口不可用")
             }
@@ -3868,6 +3919,7 @@ func runAXCommand(_ options: Options) -> JSONResult {
                 hasBlockingSheet: hasSheet,
                 detail: lastAxReadFailureDetail
             )
+            diagnostic.landmarks = landmarks
         }
         return diagnostic
     }

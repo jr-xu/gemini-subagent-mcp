@@ -1573,3 +1573,100 @@ async def test_health_mount_pool_matches_via_same_workspace_and_db_rejects_nul_p
     )
     health = await call(session, "get_subagent_health", {"cwd": str(project)})
     assert health["mount_pool"] == {"idle": 1, "available": 1, "reserved": 0, "busy": 1, "unhealthy": 0}
+
+
+@pytest.mark.parametrize(
+    ("terminal_status", "exit_code"),
+    [("timed_out", 124), ("interrupted", 14), ("failed", 16)],
+)
+async def test_late_result_reconciles_eligible_terminal_tasks(session, project, monkeypatch, terminal_status, exit_code):
+    monkeypatch.setattr(db.time, "sleep", lambda _: None)
+    tid = (await dispatch(session, project, host_commands=False))["task_id"]
+    conv_id = f"c-reconcile-{terminal_status}"
+    assert db.lease_pool_entry(conv_id, tid, str(project.parent))
+    with db._transaction(None) as conn:
+        conn.execute("UPDATE subagent_tasks SET status='running', conv_id=? WHERE id=?", (conv_id, tid))
+    db.complete_subagent_task(tid, terminal_status, exit_code=exit_code, error="stopped early")
+    # Simulate a lingering pool lease still bound to this task so reconciliation proves lease release.
+    with db._transaction(None) as conn:
+        conn.execute("UPDATE conv_pool SET status='busy', task_id=? WHERE conv_id=?", (tid, conv_id))
+
+    result_path = project / ".gemini-task" / tid / "result.md"
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.write_text("Late finished findings\nDONE\n", encoding="utf-8")
+
+    status = await call(session, "get_subagent_status", {"task_id": tid})
+    assert status["status"] == "done" and status["exit_code"] == 0 and status.get("reconciled") is True
+    assert "error" not in status and "result_has_done" not in status
+    assert db.get_subagent_task(tid)["status"] == "done"
+    assert db.get_pool_entry(conv_id)["status"] == "idle"
+    assert "[reconciled_done]" in db.get_task_log_path(tid).read_text(encoding="utf-8")
+
+
+async def test_late_result_reconciliation_rejects_cancelled_other_failures_and_unsafe_files(
+    session, project, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(db.time, "sleep", lambda _: None)
+    # 1. Cancelled, cancelled-interrupted, and non-16 failed must never reconcile; expose result_has_done.
+    for status_name, code, mark_cancel in (
+        ("cancelled", 130, True),
+        ("interrupted", 14, True),
+        ("failed", 13, False),
+    ):
+        tid = (await dispatch(session, project, host_commands=False))["task_id"]
+        if mark_cancel:
+            db.request_cancel_subagent_task(tid)
+        if status_name != "cancelled":
+            with db._transaction(None) as conn:
+                conn.execute(
+                    "UPDATE subagent_tasks SET status=?, exit_code=?, error='err' WHERE id=?",
+                    (status_name, code, tid),
+                )
+        result_path = project / ".gemini-task" / tid / "result.md"
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text("Body\nDONE\n", encoding="utf-8")
+        res = await call(session, "get_subagent_status", {"task_id": tid})
+        assert res["status"] == status_name and "reconciled" not in res
+        assert res["result_has_done"] is True
+
+    # 2. Incomplete result.md reports result_has_done=False and stays timed_out.
+    tid_inc = (await dispatch(session, project, host_commands=False))["task_id"]
+    db.complete_subagent_task(tid_inc, "timed_out", exit_code=124, error="timeout")
+    p_inc = project / ".gemini-task" / tid_inc / "result.md"
+    p_inc.parent.mkdir(parents=True, exist_ok=True)
+    p_inc.write_text("Still writing without marker\n", encoding="utf-8")
+    res_inc = await call(session, "get_subagent_status", {"task_id": tid_inc})
+    assert res_inc["status"] == "timed_out" and res_inc["result_has_done"] is False
+
+    # 3. Oversized (> 2 MiB) result.md refuses reconciliation and reports result_has_done=False.
+    tid_big = (await dispatch(session, project, host_commands=False))["task_id"]
+    db.complete_subagent_task(tid_big, "timed_out", exit_code=124, error="timeout")
+    p_big = project / ".gemini-task" / tid_big / "result.md"
+    p_big.parent.mkdir(parents=True, exist_ok=True)
+    p_big.write_bytes(b"a" * (db.MAX_RESULT_BYTES + 10) + b"\nDONE\n")
+    res_big = await call(session, "get_subagent_status", {"task_id": tid_big})
+    assert res_big["status"] == "timed_out" and res_big["file_truncated"] is True and res_big["result_has_done"] is False
+
+    # 4. Symlinked and hardlinked result.md refuse reconciliation.
+    for link_kind in ("symlink", "hardlink"):
+        tid_lnk = (await dispatch(session, project, host_commands=False))["task_id"]
+        db.complete_subagent_task(tid_lnk, "timed_out", exit_code=124, error="timeout")
+        target = tmp_path / f"target_{link_kind}.md"
+        target.write_text("sneaky\nDONE\n", encoding="utf-8")
+        p_lnk = project / ".gemini-task" / tid_lnk / "result.md"
+        p_lnk.parent.mkdir(parents=True, exist_ok=True)
+        if link_kind == "symlink":
+            p_lnk.symlink_to(target)
+        else:
+            os.link(target, p_lnk)
+        res_lnk = await call(session, "get_subagent_status", {"task_id": tid_lnk})
+        assert res_lnk["status"] == "timed_out" and "reconciled" not in res_lnk
+
+
+async def test_health_omits_landmarks_from_daemon_ax_check(session, project):
+    state = db.read_daemon_state() or {}
+    ax_check = dict(state.get("ax_check") or {"ok": True, "code": 0, "trusted": True, "gemini_running": True})
+    ax_check["landmarks"] = {"sidebar_list": {"found": True, "count": 3}, "input_field": {"found": True, "count": 1}}
+    db.write_daemon_state({**state, "ax_check": ax_check})
+    health = await call(session, "get_subagent_health", {"cwd": str(project)})
+    assert health["ax"]["ok"] is True and "landmarks" not in health["ax"]

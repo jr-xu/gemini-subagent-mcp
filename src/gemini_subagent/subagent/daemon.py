@@ -233,6 +233,20 @@ def _clean_connected_folders(raw: object) -> list[str]:
     return sorted({os.path.realpath(p) for p in raw if isinstance(p, str) and p.startswith("/") and "\0" not in p})
 
 
+def _clean_landmarks(raw: object) -> dict[str, dict[str, Any]] | None:
+    if not isinstance(raw, dict):
+        return None
+    cleaned: dict[str, dict[str, Any]] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key or not isinstance(value, dict):
+            continue
+        found = value.get("found")
+        count = value.get("count")
+        if type(found) is bool and type(count) is int and count >= 0:
+            cleaned[key] = {"found": found, "count": count}
+    return cleaned or None
+
+
 def _normalize_ax_check(code: int, reply: dict) -> dict[str, Any]:
     value = reply.get("code") if code is None or (type(code) is int and code == 0) else code
     error = reply.get("error")
@@ -248,7 +262,7 @@ def _normalize_ax_check(code: int, reply: dict) -> dict[str, Any]:
         error = None
     elif error is not None:
         error = str(error)
-    return {
+    normalized: dict[str, Any] = {
         "checked_at": db.utc_now_iso(),
         "ok": ok,
         "code": effective_code,
@@ -265,6 +279,10 @@ def _normalize_ax_check(code: int, reply: dict) -> dict[str, Any]:
         "ui_warning": reply.get("ui_warning"),
         "error": error,
     }
+    landmarks = _clean_landmarks(reply.get("landmarks"))
+    if landmarks is not None:
+        normalized["landmarks"] = landmarks
+    return normalized
 
 
 @dataclass
@@ -525,7 +543,7 @@ class SubagentDaemon:
             if code:
                 return code, access
             mount = access["mount_dir"]
-            driver.prepare_task_dir(project, tid, task["prompt"])
+            driver.prepare_task_dir(project, tid, task["prompt"], mount_dir=mount)
             conv = task["target_conv_id"]
             db.update_subagent_progress(tid, state_dir=self.state_dir, mount_dir=mount, conv_id=conv or task["conv_id"])
         else:

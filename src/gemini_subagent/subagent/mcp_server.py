@@ -178,7 +178,7 @@ def _daemon_ax_status(daemon: dict, daemon_alive: bool) -> dict:
     ok = bool(not code and ax_check.get("ok") is True)
     result = {
         "source": "daemon_state",
-        **ax_check,
+        **{k: v for k, v in ax_check.items() if k != "landmarks"},
         "ok": ok,
         "code": code,
         "trusted": ax_check.get("trusted"),
@@ -438,10 +438,12 @@ def _cursor(task_id: str, source: str, start: int, end: int, search: str, offset
     return base64.urlsafe_b64encode(raw.encode()).decode()
 
 
-def _status(task: dict) -> dict:
+def _status(task: dict, *, reconciled: bool = False) -> dict:
     tid = task["task_id"]
     terminal = task["status"] in db.TERMINAL_STATUSES
     result = {"found": True, **_overview(task)}
+    if reconciled:
+        result["reconciled"] = True
     add_optional_fields(
         result,
         {
@@ -462,6 +464,8 @@ def _status(task: dict) -> dict:
         if capped:
             result["file_truncated"] = True
         if terminal:
+            if task["status"] != "done":
+                result["result_has_done"] = (not capped) and (db._done_start(text) is not None)
             result["summary"] = text[:_SUMMARY_CHARS]
             result["truncated"] = capped or len(text) > _SUMMARY_CHARS
             if result["truncated"]:
@@ -488,7 +492,17 @@ async def _get_subagent_status_until(task_id: str, *, deadline: float | None) ->
             return {"found": False, "task_id": task_id, "error": "task_not_found"}
         remaining = 0.0 if deadline is None else deadline - time.monotonic()
         if task["status"] in db.TERMINAL_STATUSES or remaining <= 0:
-            return await asyncio.to_thread(_status, task)
+            reconciled = False
+            if db.is_reconcilable_terminal_task(task):
+                updated, reconciled = await _run_db(
+                    db.maybe_reconcile_subagent_task,
+                    task,
+                    deadline=deadline,
+                    min_remaining=0.5 if deadline is not None else None,
+                )
+                if updated is not None:
+                    task = updated
+            return await asyncio.to_thread(_status, task, reconciled=reconciled)
         await asyncio.sleep(min(interval, remaining))
         interval = min(1.0, interval * 2)
 

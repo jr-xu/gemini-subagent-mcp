@@ -3848,3 +3848,105 @@ def test_fenced_dispatch_ok_without_conv_id_finishes_interrupted_maybe_sent(offl
     assert finished["ax_invoked_at"] is not None and finished["conv_id"] is None
     assert "missing conversation ID" in finished["error"]
     assert "[dispatch_error]" in db.get_task_log_path(tid).read_text()
+
+
+def test_prepare_task_dir_manages_git_info_exclude_safely(tmp_path):
+    # 1. Standard Git repo: adds .gemini-task/ idempotently without modifying .gitignore.
+    mount = tmp_path / "mount"
+    repo = mount / "repo"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    gitignore = repo / ".gitignore"
+    gitignore.write_text("*.pyc\n", encoding="utf-8")
+
+    tid1 = "sub_1_11111111"
+    driver.prepare_task_dir(repo, tid1, "hello", mount_dir=mount)
+    exclude = repo / ".git" / "info" / "exclude"
+    first_content = exclude.read_text(encoding="utf-8")
+    assert ".gemini-task/" in first_content.splitlines()
+    assert gitignore.read_text(encoding="utf-8") == "*.pyc\n"
+    porcelain = subprocess.check_output(["git", "status", "--porcelain"], cwd=repo, text=True)
+    assert ".gemini-task" not in porcelain
+
+    # Second call is idempotent (exact bytes preserved).
+    driver.prepare_task_dir(repo, "sub_2_22222222", "again", mount_dir=mount)
+    assert exclude.read_text(encoding="utf-8") == first_content
+
+    # 2. Git worktree under same mount writes into main repo commondir/info/exclude.
+    main_repo = mount / "main_repo"
+    main_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=main_repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=main_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=main_repo, check=True)
+    (main_repo / "a.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=main_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=main_repo, check=True)
+    wt = mount / "wt_branch"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "wt", str(wt)], cwd=main_repo, check=True)
+    driver.prepare_task_dir(wt, "sub_3_33333333", "wt task", mount_dir=mount)
+    assert ".gemini-task/" in (main_repo / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()
+
+    # 3. Malicious gitdir pointing outside mount_dir is silently skipped.
+    outside = tmp_path / "outside_git"
+    outside.mkdir()
+    (outside / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    evil = mount / "evil"
+    evil.mkdir()
+    (evil / ".git").write_text(f"gitdir: {outside}\n", encoding="utf-8")
+    driver.prepare_task_dir(evil, "sub_4_44444444", "evil task", mount_dir=mount)
+    assert not (outside / "info" / "exclude").exists()
+
+    # 4. Symlinked .git/info/exclude is safely skipped without modifying target.
+    sym_repo = mount / "sym_repo"
+    sym_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=sym_repo, check=True)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("untouched\n", encoding="utf-8")
+    sym_exclude = sym_repo / ".git" / "info" / "exclude"
+    sym_exclude.unlink()
+    sym_exclude.symlink_to(victim)
+    driver.prepare_task_dir(sym_repo, "sub_5_55555555", "sym task", mount_dir=mount)
+    assert victim.read_text(encoding="utf-8") == "untouched\n"
+
+    # 5. Non-Git directory succeeds cleanly.
+    plain = mount / "plain_dir"
+    plain.mkdir()
+    task_dir, brief, _ = driver.prepare_task_dir(plain, "sub_6_66666666", "plain", mount_dir=mount)
+    assert brief.read_text(encoding="utf-8") == "plain" and task_dir.is_dir()
+
+
+def test_check_result_done_stable_and_normalize_ax_landmarks(tmp_path, monkeypatch):
+    tid = "sub_7_77777777"
+    _, _, result_path = driver.prepare_task_dir(tmp_path, tid, "prompt")
+    result_path.write_text("first\nDONE\n", encoding="utf-8")
+
+    # Changing result.md during settle window is rejected as unstable.
+    def mutate_during_sleep(_sec):
+        result_path.write_text("first\nmore content\nDONE\n", encoding="utf-8")
+
+    monkeypatch.setattr(db.time, "sleep", mutate_during_sleep)
+    ok, msg, _ = driver.check_result_done_stable(tmp_path, tid, settle_seconds=0.01)
+    assert ok is False and "changing" in msg
+
+    # Unchanged file across settle window succeeds.
+    monkeypatch.setattr(db.time, "sleep", lambda _sec: None)
+    ok2, msg2, sig2 = driver.check_result_done_stable(tmp_path, tid, settle_seconds=0.01)
+    assert ok2 is True and msg2 == "DONE" and sig2 is not None
+
+    # _normalize_ax_check retains valid landmarks and filters invalid entries.
+    from gemini_subagent.subagent.daemon import _normalize_ax_check
+
+    norm = _normalize_ax_check(
+        0,
+        {
+            "ok": True,
+            "code": 0,
+            "landmarks": {
+                "sidebar_list": {"found": True, "count": 5},
+                "bad_count": {"found": True, "count": -1},
+                "bad_bool": {"found": "yes", "count": 1},
+            },
+        },
+    )
+    assert norm["landmarks"] == {"sidebar_list": {"found": True, "count": 5}}
+    assert "landmarks" not in _normalize_ax_check(0, {"ok": True, "code": 0})
