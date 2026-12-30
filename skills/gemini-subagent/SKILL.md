@@ -9,6 +9,7 @@ Never delegate from Gemini.app, a shell child process, or `.gemini-task/`. Keep 
 
 **Token-offloading first**: Keep the host an ultra-thin control plane and final gate; move heavy reading, verification and synthesis to VM Gemini.app.
 - Never pre-read large files, ingest bulky intermediate reports, or spawn host LLM agents for polling, slice verification, synthesis, or automatic local fallback. Skip only for trivial lookups, tiny edits, interactive debugging, or local-only tools/credentials/browsers/pushes.
+- **No-MCP shell fallback**: When MCP tools are unavailable, run the equivalent CLI loop with `--json`: `gemini-subagent vm-doctor --strict --json`, `dispatch --vm --cwd <abs_host_dir> --prompt-file - --json`, `wait --vm`, `status --vm --role subagent --json`, `cancel --vm <task_id> --json`, and `logs --vm --source log <task_id>`.
 
 ## Execution rules
 

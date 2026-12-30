@@ -1,6 +1,7 @@
 """Offline CLI integration tests. All state, launch agents and app probes are test-local."""
 
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -2651,3 +2652,158 @@ def test_cli_status_and_wait_attach_tail_result_has_done(tmp_path, healthy, wait
     wt_run = json.loads(capsys.readouterr().out)["tasks"][running_id]
     assert wt_run["result_bytes"] == len(b"working...\nDONE\n")
     assert "result_has_done" not in wt_run and "file_truncated" not in wt_run
+
+
+def test_cli_dispatch_cancel_and_event_logs_local(tmp_path, healthy, monkeypatch, capsys):
+    from gemini_subagent.subagent import mcp_server as sub_mcp
+
+    project = healthy
+    monkeypatch.setattr(
+        sub_mcp,
+        "_probe",
+        lambda cwd: {"ok": True, "mount_dir": str(project), "connected_folders": [str(project)]},
+    )
+
+    # 1. Dispatch via --prompt-file - (stdin) with file-only options.
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"Review parser\nCheck edge cases\n"), encoding="utf-8"))
+    assert cli.main([
+        "dispatch", "--cwd", str(project), "--prompt-file", "-", "--request-id", "req-cli-1",
+        "--no-host-commands", "--tool-approval-mode", "deny", "--timeout-minutes", "20", "--json",
+    ]) == 0
+    queued = json.loads(capsys.readouterr().out)
+    tid = queued["task_id"]
+    assert queued["status"] == "pending" and queued["cwd"] == str(project)
+    row = db.get_subagent_task(tid)
+    assert row["prompt"] == "Review parser\nCheck edge cases\n" and row["host_commands"] == 0 and row["timeout_seconds"] == 1200
+
+    # 2. Deduplicated replay even after task failed still exits 0 (matches MCP isError=False).
+    db.complete_subagent_task(tid, "failed", exit_code=16, error="Continue limit reached without DONE")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("Review parser\nCheck edge cases\n"))
+    assert cli.main([
+        "dispatch", "--cwd", str(project), "--prompt-file", "-", "--request-id", "req-cli-1",
+        "--no-host-commands", "--tool-approval-mode", "deny", "--timeout-minutes", "20", "--json",
+    ]) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert replay["deduplicated"] is True and replay["status"] == "failed" and replay["error"]
+
+    # 3. Conflicting request_id fails with exit 1 and structured error.
+    assert cli.main([
+        "dispatch", "--cwd", str(project), "--prompt", "Different prompt", "--request-id", "req-cli-1",
+        "--no-host-commands", "--json",
+    ]) == 1
+    conflict = json.loads(capsys.readouterr().out)
+    assert conflict["error"] == "request_id_conflict" and conflict["existing_task_id"] == tid
+
+    # 4. File prompt + validation errors (oversized, invalid UTF-8, blank, NUL, timeout out of range).
+    brief = tmp_path / "brief.md"
+    brief.write_text("Followup title\nDo work\n", encoding="utf-8")
+    assert cli.main(["dispatch", "--cwd", str(project), "--prompt-file", str(brief), "--no-host-commands", "--json"]) == 0
+    tid2 = json.loads(capsys.readouterr().out)["task_id"]
+    assert tid2 != tid
+
+    bad_utf8 = tmp_path / "bad.bin"
+    bad_utf8.write_bytes(b"\xff\xfe")
+    oversized = tmp_path / "big.md"
+    oversized.write_bytes(b"a" * (db.MAX_PROMPT_BYTES + 1))
+    for bad_args in (
+        ["dispatch", "--cwd", str(project), "--prompt-file", str(bad_utf8), "--json"],
+        ["dispatch", "--cwd", str(project), "--prompt-file", str(oversized), "--json"],
+        ["dispatch", "--cwd", str(project), "--prompt", "   ", "--json"],
+        ["dispatch", "--cwd", str(project), "--prompt", "bad\x00prompt", "--json"],
+        ["dispatch", "--cwd", str(project), "--prompt", "ok", "--timeout-minutes", "121", "--json"],
+    ):
+        assert cli.main(bad_args) == 1
+        assert json.loads(capsys.readouterr().out).get("error")
+
+    # 5. logs --source log reads per-task event log; default reads result.md.
+    db.append_task_log(tid2, "dispatched", "submitted cleanly", data={"mode": "fresh"})
+    assert cli.main(["logs", "--role", "subagent", "--source", "log", tid2]) == 0
+    log_out = capsys.readouterr().out
+    assert "[dispatched]" in log_out and "submitted cleanly" in log_out
+    assert cli.main(["logs", "--role", "subagent", tid2]) == 0
+    assert "No result yet" in capsys.readouterr().out
+
+    # 6. cancel active task & unknown task.
+    assert cli.main(["cancel", tid2, "--json"]) == 0
+    cancelled = json.loads(capsys.readouterr().out)
+    assert cancelled["task_id"] == tid2 and cancelled["cancelled"] is True
+    assert cli.main(["cancel", "sub_0_00000000", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "task_not_found"
+
+
+def test_cli_dispatch_cancel_and_event_logs_vm(tmp_path, vm_config, monkeypatch, capsys):
+    cfg_path = tmp_path / "vm.json"
+    root = Path(vm_config.mounts[0].host_path)
+    host_dir = root / "子目录"
+    guest_dir = "/Volumes/Shared Projects/子目录"
+    calls = []
+
+    def remote(config, cli_args, *, input_text=None, env_forward=None, **kwargs):
+        calls.append((cli_args, input_text, env_forward))
+        if cli_args[0] == "dispatch":
+            body = {
+                "task_id": "sub_1_abcdef12",
+                "status": "pending",
+                "cwd": guest_dir,
+                "result_path": f"{guest_dir}/.gemini-task/sub_1_abcdef12/result.md",
+            }
+            return subprocess.CompletedProcess([], 0, json.dumps(body) + "\n", "")
+        if cli_args[0] == "cancel":
+            body = {"task_id": "sub_1_abcdef12", "cancelled": True, "status": "cancelled"}
+            return subprocess.CompletedProcess([], 0, json.dumps(body) + "\n", "")
+        return subprocess.CompletedProcess([], 0, f"failed timeout\n[error] failed in {guest_dir}\n", "")
+
+    monkeypatch.setattr(vm_bridge, "run_remote_cli", remote)
+    monkeypatch.setenv("SUBAGENT_DEFAULT_MODEL", "custom-model")
+    monkeypatch.setenv("UNRELATED_SECRET", "do-not-forward")
+
+    # 1. --vm dispatch sends prompt ONLY over stdin (input_text), translates paths, forwards allowlisted env.
+    prompt_body = "Title line\nSecret-free multi-line brief\n"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(prompt_body))
+    assert cli.main([
+        "dispatch", "--vm-config", str(cfg_path), "--cwd", str(host_dir), "--prompt-file", "-",
+        "--conv-id", "c_123", "--model", "m1", "--request-id=-dash-req", "--timeout-minutes", "25",
+        "--no-host-commands", "--tool-approval-mode", "deny", "--json",
+    ]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["task_id"] == "sub_1_abcdef12"
+    assert out["cwd"] == str(host_dir)
+    assert out["result_path"] == str(host_dir / ".gemini-task/sub_1_abcdef12/result.md")
+    argv, stdin_text, env_fwd = calls.pop()
+    assert stdin_text == prompt_body
+    assert prompt_body not in " ".join(argv)
+    assert f"--cwd={guest_dir}" in argv and "--prompt-file" in argv and "--no-host-commands" in argv
+    assert "--request-id=-dash-req" in argv and "--conv-id=c_123" in argv and "--model=m1" in argv
+    assert env_fwd == {"SUBAGENT_DEFAULT_MODEL": "custom-model"}
+
+    # 2. Host-side guards block before SSH (zero remote calls).
+    monkeypatch.setenv("SUBAGENT_ALLOW_DISPATCH", "0")
+    assert cli.main(["dispatch", "--vm-config", str(cfg_path), "--cwd", str(host_dir), "--prompt", "hi", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "dispatch_disabled"
+    assert not calls
+    monkeypatch.delenv("SUBAGENT_ALLOW_DISPATCH")
+
+    monkeypatch.setenv("GEMINI_BUS_IN_HOST_COMMAND", "1")
+    assert cli.main(["dispatch", "--vm-config", str(cfg_path), "--cwd", str(host_dir), "--prompt", "hi", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "recursion_blocked"
+    assert not calls
+    monkeypatch.delenv("GEMINI_BUS_IN_HOST_COMMAND")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    assert cli.main(["dispatch", "--vm-config", str(cfg_path), "--cwd", str(outside), "--prompt", "hi", "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "dir_outside_vm_mounts"
+    assert not calls
+
+    # 3. --vm cancel forwards flags and rejects malformed task IDs before SSH.
+    assert cli.main(["cancel", "--vm-config", str(cfg_path), "--cancel-host-commands", "sub_1_abcdef12", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["cancelled"] is True
+    assert calls.pop()[0] == ["cancel", "--json", "--cancel-host-commands", "--", "sub_1_abcdef12"]
+    assert cli.main(["cancel", "--vm-config", str(cfg_path), "bad-id", "--json"]) == 1
+    assert "Invalid subagent task ID" in json.loads(capsys.readouterr().out)["error"]
+    assert not calls
+
+    # 4. --vm logs --source log forwards --source log and translates guest paths in output.
+    assert cli.main(["logs", "--vm-config", str(cfg_path), "--source", "log", "sub_1_abcdef12"]) == 0
+    assert str(host_dir) in capsys.readouterr().out
+    assert calls.pop()[0] == ["logs", "--role", "subagent", "--source", "log", "--", "sub_1_abcdef12"]

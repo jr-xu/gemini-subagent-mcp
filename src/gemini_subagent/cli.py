@@ -1381,13 +1381,17 @@ def _logs(args):
             if not task:
                 raise ValueError("Unknown subagent task")
             print(task["status"], task["error"] or "")
+            source = getattr(args, "source", "result")
             try:
-                data, truncated = sub_db.safe_read_task_result(Path(task["cwd"]), args.task_id)
+                if source == "log":
+                    data, truncated = sub_db.safe_read_regular_file(sub_db.get_task_log_path(args.task_id))
+                else:
+                    data, truncated = sub_db.safe_read_task_result(Path(task["cwd"]), args.task_id)
                 print(data.decode(errors="replace"))
                 if truncated:
                     print("[truncated]")
             except FileNotFoundError:
-                print("No result yet")
+                print("No log yet" if source == "log" else "No result yet")
             return
         paths = [host_db.derive_log_path(args.task_id)]
     else:
@@ -1459,8 +1463,11 @@ def _vm_operation(args):
             argv.append("--reconcile")
         for task_id in _validated_task_ids(args.role, args.task_ids):
             argv.extend(["--task-id", task_id])
-    elif args.command == "logs" and args.task_id is not None:
-        argv.extend(["--", args.task_id])
+    elif args.command == "logs":
+        if getattr(args, "source", "result") != "result":
+            argv.extend(["--source", args.source])
+        if args.task_id is not None:
+            argv.extend(["--", args.task_id])
     elif args.command == "clean":
         argv.extend(["--keep-days", str(args.keep_days), "--keep-min", str(args.keep_min)])
         if args.dry_run:
@@ -1572,6 +1579,162 @@ def _wait(args):
     return int(not satisfied)
 
 
+def _read_prompt(args) -> str:
+    limit = sub_db.MAX_PROMPT_BYTES
+    if args.prompt is not None:
+        prompt = args.prompt
+        try:
+            encoded = prompt.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("Prompt must be valid UTF-8.") from exc
+        if len(encoded) > limit:
+            raise ValueError(f"Prompt exceeds maximum size ({limit} bytes).")
+    else:
+        if args.prompt_file == "-":
+            if hasattr(sys.stdin, "buffer"):
+                raw = sys.stdin.buffer.read(limit + 1)
+            else:
+                raw = sys.stdin.read(limit + 1).encode("utf-8")
+        else:
+            with open(Path(args.prompt_file).expanduser(), "rb") as stream:
+                raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError(f"Prompt exceeds maximum size ({limit} bytes).")
+        try:
+            prompt = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Prompt must be valid UTF-8: {exc}") from exc
+    if not prompt.strip() or "\0" in prompt:
+        raise ValueError("Invalid or empty prompt.")
+    return prompt
+
+
+def _unwrap_tool_result(result) -> tuple[dict, bool]:
+    text = result.content[0].text if result.content else ""
+    payload = json.loads(text) if text else {}
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid tool response payload")
+    return payload, bool(result.isError)
+
+
+def _parse_guest_json(result, mounts) -> dict:
+    raw = (result.stdout or "").strip()
+    if not raw:
+        detail = (result.stderr or "").strip() or f"Remote command exited with {result.returncode}"
+        raise ValueError(mounts.replace_guest_paths_in_text(detail))
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        detail = (result.stderr or raw).strip()
+        raise ValueError(mounts.replace_guest_paths_in_text(detail)) from exc
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid guest JSON response")
+    return vm_bridge.translate_guest_payload(payload, mounts)
+
+
+def _emit_cli_payload(payload: dict, is_error: bool, args, summary: str) -> int:
+    if args.json:
+        _print_json(payload)
+    elif is_error:
+        print(payload.get("message") or payload.get("error") or "Command failed", file=sys.stderr)
+    else:
+        print(summary)
+    return 1 if is_error else 0
+
+
+def _forwarded_proxy_env() -> dict[str, str] | None:
+    forward = {k: os.environ[k] for k in sorted(vm_bridge.ALLOWLISTED_PROXY_ENV_KEYS) if k in os.environ}
+    return forward or None
+
+
+def _dispatch(args) -> int:
+    prompt = _read_prompt(args)
+    if not 1 <= args.timeout_minutes <= 120:
+        raise ValueError("timeout_minutes must be between 1 and 120.")
+    for name, value in (("conv_id", args.conv_id), ("model", args.model)):
+        value.encode("utf-8")
+        if value != value.strip() or has_control_chars(value):
+            raise ValueError(f"Invalid {name}.")
+    sub_db.validate_request_id(args.request_id or None)
+
+    if args.vm or args.vm_config is not None:
+        config = vm_bridge.load_vm_config(args.vm_config)
+        mounts = vm_bridge.MountTable(config.mounts)
+        try:
+            translated = vm_bridge.translate_tool_arguments("dispatch_subagent", {"cwd": args.cwd}, mounts)
+        except vm_bridge.BridgeToolError as exc:
+            payload = {"error": exc.error, "message": exc.message, **exc.extra}
+            return _emit_cli_payload(payload, True, args, "")
+        argv = [
+            "dispatch",
+            f"--cwd={translated['cwd']}",
+            "--prompt-file", "-",
+            "--timeout-minutes", str(args.timeout_minutes),
+            "--tool-approval-mode", args.tool_approval_mode,
+            "--json",
+        ]
+        if args.conv_id:
+            argv.append(f"--conv-id={args.conv_id}")
+        if args.model:
+            argv.append(f"--model={args.model}")
+        if args.request_id:
+            argv.append(f"--request-id={args.request_id}")
+        if not args.host_commands:
+            argv.append("--no-host-commands")
+        try:
+            result = vm_bridge.run_remote_cli(config, argv, input_text=prompt, env_forward=_forwarded_proxy_env())
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
+        payload = _parse_guest_json(result, mounts)
+        is_error = result.returncode != 0
+    else:
+        from .subagent import mcp_server as sub_mcp
+
+        result = asyncio.run(
+            sub_mcp.dispatch_subagent(
+                cwd=args.cwd,
+                prompt=prompt,
+                conv_id=args.conv_id,
+                model=args.model,
+                timeout_minutes=args.timeout_minutes,
+                request_id=args.request_id,
+                tool_approval_mode=args.tool_approval_mode,
+                host_commands=args.host_commands,
+            )
+        )
+        payload, is_error = _unwrap_tool_result(result)
+    summary = f"{payload.get('task_id', '')} {payload.get('status', '')} {payload.get('cwd', '')}".strip()
+    return _emit_cli_payload(payload, is_error, args, summary)
+
+
+def _cancel(args) -> int:
+    if not sub_db.SUBAGENT_TASK_ID_RE.fullmatch(args.task_id):
+        raise ValueError("Invalid subagent task ID")
+    if args.vm or args.vm_config is not None:
+        config = vm_bridge.load_vm_config(args.vm_config)
+        mounts = vm_bridge.MountTable(config.mounts)
+        argv = ["cancel", "--json"]
+        if args.cancel_host_commands:
+            argv.append("--cancel-host-commands")
+        argv.extend(["--", args.task_id])
+        try:
+            result = vm_bridge.run_remote_cli(config, argv, env_forward=_forwarded_proxy_env())
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
+        payload = _parse_guest_json(result, mounts)
+        is_error = result.returncode != 0
+    else:
+        from .subagent import mcp_server as sub_mcp
+
+        result = asyncio.run(
+            sub_mcp.cancel_subagent_task(task_id=args.task_id, cancel_host_commands=args.cancel_host_commands)
+        )
+        payload, is_error = _unwrap_tool_result(result)
+    state = "cancelled" if payload.get("cancelled") else "unchanged"
+    summary = f"{payload.get('task_id', '')} {payload.get('status', '')} {state}".strip()
+    return _emit_cli_payload(payload, is_error, args, summary)
+
+
 def _operations(args):
     if args.command in ("status", "logs", "clean", "restart") and (args.vm or args.vm_config is not None):
         return _vm_operation(args)
@@ -1619,14 +1782,9 @@ def _positive(value):
     return n
 
 
-def main(argv=None):
+def _build_parser(entrypoints):
     parser = argparse.ArgumentParser(prog=NAME)
     commands = parser.add_subparsers(dest="command", required=True)
-    entrypoints = {
-        "host-mcp": "host.mcp_server",
-        "daemon": "subagent.daemon",
-        "worker": "host.worker",
-    }
     for name in entrypoints:
         commands.add_parser(name, help=f"Run {name}")
     mcp = commands.add_parser("subagent-mcp", help="Run subagent-mcp")
@@ -1656,6 +1814,29 @@ def main(argv=None):
     setup = commands.add_parser("setup-agent", help="Configure MCP and install the delegation skill")
     setup.add_argument("--agent", choices=(*CONFIGS, "all"), required=True)
     setup.add_argument("--home", type=Path, default=Path.home())
+    dispatch = commands.add_parser("dispatch", help="Queue a Gemini.app subagent task or followup and return immediately")
+    dispatch.add_argument("--cwd", required=True, help="Absolute project directory inside a connected folder")
+    prompt_group = dispatch.add_mutually_exclusive_group(required=True)
+    prompt_group.add_argument("--prompt", help="Task brief or followup text")
+    prompt_group.add_argument("--prompt-file", metavar="PATH", help="Read UTF-8 prompt from file or '-' for stdin")
+    dispatch.add_argument("--conv-id", default="", help="Existing conv_id to continue (empty starts new task)")
+    dispatch.add_argument("--model", default="", help="Optional Gemini.app model name")
+    dispatch.add_argument("--timeout-minutes", type=_positive, default=15, help="Task timeout in minutes (1..120)")
+    dispatch.add_argument("--request-id", default="", help="Optional idempotency key")
+    dispatch.add_argument(
+        "--no-host-commands", dest="host_commands", action="store_false", default=True,
+        help="Disable shell command runner requirement (file-only mode)",
+    )
+    dispatch.add_argument(
+        "--tool-approval-mode", choices=("deny", "readonly_only", "allow_host_commands"), default="deny",
+        help="Tool confirmation mode (capped by daemon policy)",
+    )
+    cancel = commands.add_parser("cancel", help="Request cancellation for a subagent task")
+    cancel.add_argument("task_id", metavar="TASK_ID")
+    cancel.add_argument(
+        "--cancel-host-commands", action="store_true", default=False,
+        help="Also cancel overlapping shell commands in the same workspace",
+    )
     status = commands.add_parser("status", help="Show heartbeats and recent tasks")
     status.add_argument("--cwd", type=Path)
     status.add_argument("--limit", type=_positive, default=10)
@@ -1668,6 +1849,7 @@ def main(argv=None):
     wait.add_argument("--interval", type=_positive, default=10, help="Seconds between polls (default 10, max 60)")
     logs = commands.add_parser("logs", help="Read service logs or task output")
     logs.add_argument("--role", choices=SERVICES, default="subagent")
+    logs.add_argument("--source", choices=("result", "log"), default="result", help="Subagent task output: result or event log")
     logs.add_argument("task_id", nargs="?")
     clean = commands.add_parser("clean", help="Prune terminal tasks by age and retention count")
     clean.add_argument("--keep-days", type=_nonnegative, default=14)
@@ -1680,12 +1862,12 @@ def main(argv=None):
         command.add_argument("--role", choices=(*SERVICES, "all"), default="subagent" if command is install else "all")
     for command in (clean, setup, install, vm_install):
         command.add_argument("--dry-run", action="store_true")
-    for command in (mcp, setup, status, wait, logs, clean, restart):
+    for command in (mcp, setup, dispatch, cancel, status, wait, logs, clean, restart):
         command.add_argument("--vm", action="store_true", help="Use the configured macOS VM")
         command.add_argument("--vm-config", metavar="PATH", help="VM configuration file (implies --vm)")
     resolve = commands.add_parser("resolve-mount", help="Find the connected folder for a project")
     resolve.add_argument("--dir", type=Path, required=True)
-    for command in (doctor, vm_doctor, resolve, status, wait):
+    for command in (doctor, vm_doctor, resolve, dispatch, cancel, status, wait):
         command.add_argument("--json", action="store_true")
     commands.add_parser("build-helper", help="Build the Swift AX helper if needed")
     commands.add_parser("refresh-env", help="Request a worker environment refresh")
@@ -1693,6 +1875,16 @@ def main(argv=None):
     group = unlock.add_mutually_exclusive_group(required=True)
     group.add_argument("directory", nargs="?", type=Path, metavar="DIR")
     group.add_argument("--all", action="store_true")
+    return parser
+
+
+def main(argv=None):
+    entrypoints = {
+        "host-mcp": "host.mcp_server",
+        "daemon": "subagent.daemon",
+        "worker": "host.worker",
+    }
+    parser = _build_parser(entrypoints)
     if argv is None:
         argv = sys.argv[1:]
     args = parser.parse_args(argv)
@@ -1714,6 +1906,8 @@ def main(argv=None):
             "install-service": _install,
             "install-vm-service": _install_vm_service,
             "setup-agent": _setup,
+            "dispatch": _dispatch,
+            "cancel": _cancel,
             "wait": _wait,
         }.get(args.command, _operations)
         return handler(args)

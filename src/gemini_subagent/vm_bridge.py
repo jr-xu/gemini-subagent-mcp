@@ -551,12 +551,16 @@ def run_remote_cli(
     *,
     vm_ip: str | None = None,
     timeout_sec: float = 120.0,
+    input_text: str | None = None,
+    env_forward: Mapping[str, str] | None = None,
     runner=subprocess.run,
 ) -> subprocess.CompletedProcess[str]:
     if vm_ip is None:
         vm_ip = resolve_vm_ip(config, runner=runner)
-    argv = build_ssh_command(config, vm_ip, [config.guest_cli_bin, *cli_args])
-    return runner(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_sec)
+    argv = build_ssh_command(config, vm_ip, [config.guest_cli_bin, *cli_args], env_forward=env_forward)
+    if input_text is None:
+        return runner(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_sec)
+    return runner(argv, input=input_text, capture_output=True, text=True, timeout=timeout_sec)
 
 
 def _in_memory(stream: BinaryIO) -> bool:

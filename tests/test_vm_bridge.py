@@ -467,6 +467,23 @@ def test_tart_resolution_and_cli_runner(config, tmp_path, monkeypatch):
     vm.run_remote_cli(config, ["status"], vm_ip=IP, runner=runner)
     assert runner.call_count == 1
 
+    runner = Mock(return_value=completed)
+    vm.run_remote_cli(
+        config,
+        ["dispatch", "--prompt-file", "-"],
+        vm_ip=IP,
+        input_text="brief body\n",
+        env_forward={"SUBAGENT_DEFAULT_MODEL": "neon"},
+        runner=runner,
+    )
+    call = runner.call_args
+    assert shlex.split(call.args[0][-1]) == [
+        "env", "SUBAGENT_DEFAULT_MODEL=neon", config.guest_cli_bin, "dispatch", "--prompt-file", "-",
+    ]
+    assert call.kwargs == {"input": "brief body\n", "text": True, "capture_output": True, "timeout": 120.0}
+    with pytest.raises(ValueError, match="Disallowed proxy environment key"):
+        vm.run_remote_cli(config, ["status"], vm_ip=IP, env_forward={"SECRET": "1"}, runner=runner)
+
 
 @pytest.mark.parametrize("output", ["", "host", "-oProxyCommand=whoami", IP + "\n" + IP, "fe80::1%en0", IP + "\0"])
 def test_reject_invalid_tart_and_ssh_ips(config, output, monkeypatch):

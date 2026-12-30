@@ -128,13 +128,15 @@ gemini-subagent install-service --role all \
 
 ## 运维与卸载
 
-下表命令均以 `gemini-subagent` 开头。前五项省略 VM 参数时操作当前机器。
+下表命令均以 `gemini-subagent` 开头。前七项省略 VM 参数时操作当前机器；无 MCP 的纯 Shell 代理可直接用 `vm-doctor` / `dispatch --vm` / `wait --vm` / `status --vm` / `cancel --vm` / `logs --vm` 走完完整闭环。
 
 | 命令 | 行为 |
 |---|---|
+| `dispatch --vm --cwd DIR (--prompt TEXT \| --prompt-file PATH) [--conv-id ID] [--request-id ID] [--no-host-commands] [--tool-approval-mode MODE] [--json]` | 通过 CLI 派发或追问子任务并立即返回（`--prompt-file -` 读标准输入，`--vm` 下经 SSH stdin 透传正文，不经命令行参数） |
+| `cancel --vm TASK_ID [--cancel-host-commands] [--json]` | 请求取消指定子任务（可选联动取消同工作区 shell 命令） |
 | `status --vm [--role ROLE] [--cwd DIR] [--limit N] [--task-id ID ...] [--json]` | 查看虚拟机心跳与近期任务，默认每个角色 10 条。可按任务 ID 筛选，目录传宿主机路径 |
 | `wait --vm TASK_ID... [--any] [--timeout N] [--interval S] [--json]` | 批量等待子任务进入终态（加 `--any` 在首个终态即返回用于流式接力），JSON 中的 `result_path` 映射到宿主机 |
-| `logs --vm [--role ROLE] [TASK_ID]` | 读取虚拟机服务日志或任务结果。默认任务派发面，命令输出用 `--role host` |
+| `logs --vm [--role ROLE] [--source result\|log] [TASK_ID]` | 读取虚拟机服务日志、任务结果或每任务事件日志（`--source log`）。默认任务派发面，命令输出用 `--role host` |
 | `clean --vm [--role ROLE] [--keep-days 14] [--keep-min 50] [--dry-run]` | 清理虚拟机终态记录，建议先预览。默认处理两个角色 |
 | `restart --vm` | 默认或 `--role all` 重启宿主机 Tart LaunchAgent，可能中断所有任务。单独传 `--role subagent` 或 `--role host` 只重启对应虚拟机服务 |
 | `install-vm-service [--tart-bin PATH]` | 写入并加载 `com.local.gemini-subagent.vm`。自定义 Tart 绝对路径建议同步写入配置的 `tart_bin`，以便检查一致性 |
