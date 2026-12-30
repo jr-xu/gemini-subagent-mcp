@@ -14,9 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    runs-on: macos-latest
-    timeout-minutes: 20
+  maxwell:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
@@ -24,13 +24,11 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - name: Install Python 3.12 and sync dependencies
+      - name: Install Python 3.12 and lint dependencies
         run: |
           uv python install 3.12
-          uv sync --frozen --group dev --group lint
-      - name: Run full verification gate
-        run: bash scripts/check.sh --online
-      - name: Clean transient bytecode and run maxwell strict gate
+          uv sync --frozen --group lint
+      - name: Run maxwell strict gate
         run: |
           find src tests -name __pycache__ -type d -exec rm -rf {} +
           uv tool run --from "git+https://github.com/jr-xu/maxwell@b7260bedd015afcf1489df1289a68542cd33966f" maxwell check --strict
@@ -151,3 +149,20 @@ jobs:
                   raise SystemExit(f"maxwell.toml added to [{section}].{field}: {sorted(added)}")
           print("maxwell baseline and threshold guard passed")
           PY
+
+  verify:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install Python 3.12 and sync dependencies
+        run: |
+          uv python install 3.12
+          uv sync --frozen --group dev --group lint
+      - name: Run full verification gate
+        run: bash scripts/check.sh --online
