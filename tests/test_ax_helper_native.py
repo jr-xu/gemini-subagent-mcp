@@ -21,6 +21,7 @@ from conftest import dir_snapshot
 from gemini_subagent.subagent import ax_client
 
 NATIVE = Path(ax_client.__file__).parent / "native"
+SWIFT_SOURCES = ax_client.HELPER_SOURCE_FILES
 SWIFT = NATIVE / "ax_helper.swift"
 SWIFT_SELF_TEST = Path(__file__).parent / "native" / "ax_helper_selftest.swift"
 LAUNCHER_C = NATIVE / "launcher.c"
@@ -65,25 +66,53 @@ def _fresh_prebuilt_helper() -> Path | None:
     binary = Path(configured)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         return None
-    if binary.stat().st_mtime_ns < max(SWIFT.stat().st_mtime_ns, SWIFT_SELF_TEST.stat().st_mtime_ns):
+    if binary.stat().st_mtime_ns < max(path.stat().st_mtime_ns for path in (*SWIFT_SOURCES, SWIFT_SELF_TEST)):
         return None
     return binary
 
 
-@pytest.mark.parametrize("newer", ["SWIFT", "SWIFT_SELF_TEST"])
+@pytest.mark.parametrize("newer", ["a.swift", "b.swift", "SWIFT_SELF_TEST"])
 def test_prebuilt_helper_freshness(tmp_path, monkeypatch, newer):
     binary = tmp_path / "helper"
     binary.touch(mode=0o755)
     monkeypatch.setenv("GEMINI_SUBAGENT_TEST_SWIFT_HELPER", str(binary))
-    for key in ("SWIFT", "SWIFT_SELF_TEST"):
-        source = tmp_path / key
+    sources = []
+    for name in ("a.swift", "b.swift"):
+        source = tmp_path / name
         source.touch()
         os.utime(source, (1, 1))
-        monkeypatch.setattr(sys.modules[__name__], key, source)
+        sources.append(source)
+    selftest = tmp_path / "SWIFT_SELF_TEST"
+    selftest.touch()
+    os.utime(selftest, (1, 1))
+    monkeypatch.setattr(sys.modules[__name__], "SWIFT_SOURCES", tuple(sources))
+    monkeypatch.setattr(sys.modules[__name__], "SWIFT_SELF_TEST", selftest)
     os.utime(binary, (2, 2))
     assert _fresh_prebuilt_helper() == binary
     os.utime(tmp_path / newer, (3, 3))
     assert _fresh_prebuilt_helper() is None
+
+
+def test_multi_file_helper_source_sha256_and_manifest(tmp_path):
+    expected = ("ax_confirm.swift", "ax_core.swift", "ax_helper.swift", "ax_ui.swift")
+    assert tuple(path.name for path in ax_client.HELPER_SOURCE_FILES) == expected
+    assert tuple(sorted(path.name for path in NATIVE.glob("*.swift"))) == expected
+
+    copies = []
+    for path in ax_client.HELPER_SOURCE_FILES:
+        dst = tmp_path / path.name
+        dst.write_bytes(path.read_bytes())
+        copies.append(dst)
+    baseline = ax_client.source_sha256(copies)
+    assert baseline == ax_client.source_sha256()
+    for target in copies:
+        original = target.read_bytes()
+        target.write_bytes(original + b"\n// bump\n")
+        assert ax_client.source_sha256(copies) != baseline
+        target.write_bytes(original)
+    single = tmp_path / "single.swift"
+    single.write_bytes(b"print(1)\n")
+    assert ax_client.source_sha256(single) == hashlib.sha256(b"print(1)\n").hexdigest()
 
 
 @pytest.fixture(scope="session")
@@ -93,7 +122,7 @@ def swift_helper(tmp_path_factory):
     tmp_path = tmp_path_factory.mktemp("swift")
     binary = tmp_path / "gemini-ax-helper"
     compiled = subprocess.run(
-        ["swiftc", "-Onone", "-warnings-as-errors", "-D", "AX_HELPER_SELF_TEST", SWIFT, SWIFT_SELF_TEST, "-o", binary],
+        ["swiftc", "-Onone", "-warnings-as-errors", "-D", "AX_HELPER_SELF_TEST", *SWIFT_SOURCES, SWIFT_SELF_TEST, "-o", binary],
         capture_output=True,
         text=True,
         timeout=150,
@@ -107,7 +136,7 @@ def swift_helper(tmp_path_factory):
 def test_swift_production_cli(tmp_path):
     binary = tmp_path / "gemini-ax-helper"
     compiled = subprocess.run(
-        ["swiftc", "-Onone", "-warnings-as-errors", "-parse-as-library", SWIFT, "-o", binary],
+        ["swiftc", "-Onone", "-warnings-as-errors", "-parse-as-library", *SWIFT_SOURCES, "-o", binary],
         capture_output=True,
         text=True,
         timeout=150,

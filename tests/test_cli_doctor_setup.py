@@ -2223,7 +2223,10 @@ def test_pyproject_wheel_packaging_includes_skill_and_native_assets():
     assert wheel["force-include"]["skills/gemini-subagent/SKILL.md"] == "gemini_subagent/skills/gemini-subagent/SKILL.md"
     artifacts = set(wheel["artifacts"])
     assert {
+        "src/gemini_subagent/subagent/native/ax_confirm.swift",
+        "src/gemini_subagent/subagent/native/ax_core.swift",
         "src/gemini_subagent/subagent/native/ax_helper.swift",
+        "src/gemini_subagent/subagent/native/ax_ui.swift",
         "src/gemini_subagent/subagent/native/launcher.c",
         "src/gemini_subagent/subagent/daemon.plist.example",
         "src/gemini_subagent/host/worker.plist.example",

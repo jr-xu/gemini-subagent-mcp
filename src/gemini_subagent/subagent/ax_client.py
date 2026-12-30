@@ -19,6 +19,12 @@ from typing import Any
 from ..mcp_common import fold_path, validate_utf8_text
 
 _NATIVE = Path(__file__).parent / "native"
+HELPER_SOURCE_FILES: tuple[Path, ...] = (
+    _NATIVE / "ax_confirm.swift",
+    _NATIVE / "ax_core.swift",
+    _NATIVE / "ax_helper.swift",
+    _NATIVE / "ax_ui.swift",
+)
 _SOURCE = _NATIVE / "ax_helper.swift"
 HELPER_BINARY_NAME = "gemini-ax-helper"
 INSTALL_MARKER_NAME = ".gemini-subagent-install"
@@ -99,8 +105,27 @@ def has_symlinked_artifact(path: Path) -> bool:
     return path.is_symlink() or hash_path(path).is_symlink()
 
 
-def source_sha256(helper_src: Path | None = None) -> str:
-    return hashlib.sha256((helper_src or _SOURCE).read_bytes()).hexdigest()
+def _resolve_helper_sources(helper_src: Path | Iterable[Path] | None = None) -> tuple[Path, ...]:
+    if helper_src is None:
+        return HELPER_SOURCE_FILES
+    if isinstance(helper_src, (Path, str, os.PathLike)):
+        return (Path(helper_src),)
+    sources = tuple(Path(path) for path in helper_src)
+    if not sources:
+        raise ValueError("helper_src must contain at least one Swift source file")
+    return sources
+
+
+def source_sha256(helper_src: Path | Iterable[Path] | None = None) -> str:
+    sources = _resolve_helper_sources(helper_src)
+    if len(sources) == 1:
+        return hashlib.sha256(sources[0].read_bytes()).hexdigest()
+    hasher = hashlib.sha256()
+    for path in sorted(sources, key=lambda item: item.name):
+        data = path.read_bytes()
+        hasher.update(f"{path.name}\0{len(data)}\0".encode("utf-8"))
+        hasher.update(data)
+    return hasher.hexdigest()
 
 
 def _check_artifact_links(binary: Path) -> None:
@@ -150,7 +175,9 @@ def _is_missing_quarantine_xattr(attr: Any, binary: Path) -> bool:
     return stderr.strip() == f"xattr: {binary}: No such xattr: com.apple.quarantine"
 
 
-def check_helper_binary_readonly(helper_bin: Path | None = None, helper_src: Path | None = None) -> dict[str, Any]:
+def check_helper_binary_readonly(
+    helper_bin: Path | None = None, helper_src: Path | Iterable[Path] | None = None
+) -> dict[str, Any]:
     """Inspect a helper without installing, repairing, or executing it."""
     binary = get_helper_binary_path(helper_bin)
     try:
@@ -224,19 +251,21 @@ def _build_lock(binary: Path):
         os.close(fd)
 
 
-def ensure_helper_binary(helper_bin: Path | None = None, helper_src: Path | None = None) -> Path:
+def ensure_helper_binary(
+    helper_bin: Path | None = None, helper_src: Path | Iterable[Path] | None = None
+) -> Path:
     """Only replace the executable when the source or usability checks require it."""
     binary = get_helper_binary_path(helper_bin)
-    source = helper_src or _SOURCE
+    sources = _resolve_helper_sources(helper_src)
     _check_artifact_links(binary)
-    status = check_helper_binary_readonly(binary, source)
+    status = check_helper_binary_readonly(binary, sources)
     if helper_binary_error(status) is None:
         return binary
 
     binary.parent.mkdir(parents=True, exist_ok=True)
     with _build_lock(binary):
         _check_artifact_links(binary)
-        status = check_helper_binary_readonly(binary, source)
+        status = check_helper_binary_readonly(binary, sources)
         if status["arch_ok"] and not status["quarantined"] and not status["stale"]:
             if not status["executable"]:
                 fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -249,7 +278,7 @@ def ensure_helper_binary(helper_bin: Path | None = None, helper_src: Path | None
                     os.close(fd)
             return binary
 
-        digest = source_sha256(source)
+        digest = source_sha256(sources)
         with tempfile.TemporaryDirectory(dir=binary.parent) as tmp:
             built = Path(tmp) / HELPER_BINARY_NAME
             subprocess.run(
@@ -261,7 +290,7 @@ def ensure_helper_binary(helper_bin: Path | None = None, helper_src: Path | None
                     "Cocoa",
                     "-framework",
                     "ApplicationServices",
-                    str(source),
+                    *(str(path) for path in sources),
                     "-o",
                     str(built),
                 ],

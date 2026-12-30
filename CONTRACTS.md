@@ -108,7 +108,7 @@ When `shell_updates_since` is supplied as epoch seconds, the result also include
   - `continue-conv --conv-id <id> --dir <mount_dir> --prompt-file <path> [--model <m>] [--skip-post-wait]`
   - `stop-conv --conv-id <id>`
   - `dump`
-- Compile production `ax_helper.swift` with `-parse-as-library`. Only the test build includes `self-test-tool-confirmation` (exit 0 on success). Compile it with `-D AX_HELPER_SELF_TEST` and `tests/native/ax_helper_selftest.swift` alongside the helper source.
+- Compile production helper sources (`ax_confirm.swift`, `ax_core.swift`, `ax_helper.swift`, `ax_ui.swift`) together with `-parse-as-library` (listed in `ax_client.HELPER_SOURCE_FILES`; multi-file SHA-256 hashes every source deterministically). Only the test build includes `self-test-tool-confirmation` (exit 0 on success). Compile it with `-D AX_HELPER_SELF_TEST` and `tests/native/ax_helper_selftest.swift` alongside all helper sources.
 - Public helpers in `ax_client.py`
   - `HELPER_BINARY_NAME` (`gemini-ax-helper`) and `INSTALL_MARKER_NAME` (`.gemini-subagent-install`) identify managed installations.
   - `hash_path(binary)` locates the SHA-256 stamp. `has_symlinked_artifact(binary)` checks both the binary and its stamp for symlinks. `helper_binary_error` reports why a helper is unusable.

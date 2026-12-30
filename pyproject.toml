@@ -33,7 +33,10 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/gemini_subagent"]
 artifacts = [
+    "src/gemini_subagent/subagent/native/ax_confirm.swift",
+    "src/gemini_subagent/subagent/native/ax_core.swift",
     "src/gemini_subagent/subagent/native/ax_helper.swift",
+    "src/gemini_subagent/subagent/native/ax_ui.swift",
     "src/gemini_subagent/subagent/native/launcher.c",
     "src/gemini_subagent/subagent/daemon.plist.example",
     "src/gemini_subagent/host/worker.plist.example",

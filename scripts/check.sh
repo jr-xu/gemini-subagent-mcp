@@ -39,11 +39,17 @@ step "2/7 Shell syntax (bash -n)"
 for script in install.sh uninstall.sh scripts/common.sh scripts/check.sh; do bash -n "$script"; done
 
 step "3/7 Swift AX helper compile (-warnings-as-errors) & self-tests"
+HELPER_SWIFT_SOURCES=(
+    src/gemini_subagent/subagent/native/ax_confirm.swift
+    src/gemini_subagent/subagent/native/ax_core.swift
+    src/gemini_subagent/subagent/native/ax_helper.swift
+    src/gemini_subagent/subagent/native/ax_ui.swift
+)
 swiftc -O -warnings-as-errors -parse-as-library -framework Cocoa -framework ApplicationServices \
-    src/gemini_subagent/subagent/native/ax_helper.swift \
+    "${HELPER_SWIFT_SOURCES[@]}" \
     -o "$TMPDIR_WORK/ax_helper_prod"
 swiftc -O -warnings-as-errors -D AX_HELPER_SELF_TEST -framework Cocoa -framework ApplicationServices \
-    src/gemini_subagent/subagent/native/ax_helper.swift \
+    "${HELPER_SWIFT_SOURCES[@]}" \
     tests/native/ax_helper_selftest.swift \
     -o "$TMPDIR_WORK/ax_helper"
 export GEMINI_SUBAGENT_TEST_SWIFT_HELPER="$TMPDIR_WORK/ax_helper"
@@ -92,7 +98,10 @@ with zipfile.ZipFile(wheels[0]) as zf:
     names = set(zf.namelist())
 required = {
     "gemini_subagent/skills/gemini-subagent/SKILL.md",
+    "gemini_subagent/subagent/native/ax_confirm.swift",
+    "gemini_subagent/subagent/native/ax_core.swift",
     "gemini_subagent/subagent/native/ax_helper.swift",
+    "gemini_subagent/subagent/native/ax_ui.swift",
     "gemini_subagent/subagent/native/launcher.c",
     "gemini_subagent/subagent/daemon.plist.example",
     "gemini_subagent/host/worker.plist.example",

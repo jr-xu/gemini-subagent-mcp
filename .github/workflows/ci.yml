@@ -34,3 +34,120 @@ jobs:
         run: |
           find src tests -name __pycache__ -type d -exec rm -rf {} +
           uv tool run --from "git+https://github.com/jr-xu/maxwell@b7260bedd015afcf1489df1289a68542cd33966f" maxwell check --strict
+      - name: Reject new baseline exemptions or loosened thresholds
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000')
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags --depth=1 origin "refs/heads/$BASE_REF"
+            BASE_REV=FETCH_HEAD
+          else
+            git fetch --no-tags --depth=1 origin "$PUSH_BEFORE"
+            BASE_REV="$PUSH_BEFORE"
+          fi
+          BASE_REV="$BASE_REV" uv run --frozen --no-sync python -B - <<'PY'
+          import json, os, subprocess, tomllib
+          from pathlib import Path
+
+          base_rev = os.environ["BASE_REV"]
+          base_json = json.loads(subprocess.check_output(["git", "show", f"{base_rev}:.maxwell_baseline.json"]))["counts"]
+          cur_json = json.loads(Path(".maxwell_baseline.json").read_bytes())["counts"]
+          added = [key for key, count in cur_json.items() if key not in base_json or count > base_json[key]]
+          if added:
+              raise SystemExit("New or increased baseline exemptions: " + ", ".join(sorted(added)))
+
+          base_cfg = tomllib.loads(subprocess.check_output(["git", "show", f"{base_rev}:maxwell.toml"]).decode("utf-8"))
+          cur_cfg = tomllib.loads(Path("maxwell.toml").read_text(encoding="utf-8"))
+          for section in ("docs", "code", "disk"):
+              if base_cfg.get(section, {}).get("mode") == "strict" and cur_cfg.get(section, {}).get("mode") != "strict":
+                  raise SystemExit(f"maxwell.toml weakened [{section}].mode from strict")
+          if base_cfg.get("baseline", {}).get("file") != cur_cfg.get("baseline", {}).get("file"):
+              raise SystemExit("maxwell.toml changed [baseline].file")
+          for path, bval in base_cfg.get("docs", {}).get("line_limits", {}).items():
+              cval = cur_cfg.get("docs", {}).get("line_limits", {}).get(path, 0)
+              if not 0 < cval <= bval:
+                  raise SystemExit(f"maxwell.toml loosened [docs.line_limits] {path}: {bval} -> {cval}")
+          for section, field in (
+              ("code", "max_cc"), ("code", "max_func_lines"),
+              ("disk", "max_tracked_file_kb"), ("disk", "build_limit_mb"),
+          ):
+              bval = base_cfg.get(section, {}).get(field, 0)
+              cval = cur_cfg.get(section, {}).get(field, 0)
+              if bval > 0 and not 0 < cval <= bval:
+                  raise SystemExit(f"maxwell.toml loosened [{section}].{field}: {bval} -> {cval}")
+          for section, field in (
+              ("docs", "check_links"), ("docs", "check_local_paths"),
+              ("disk", "check_git_garbage"), ("main_gate", "enabled"),
+              ("main_gate", "require_checklist"), ("main_gate", "protected_files_require_tty"),
+          ):
+              if base_cfg.get(section, {}).get(field) is True and cur_cfg.get(section, {}).get(field) is not True:
+                  raise SystemExit(f"maxwell.toml weakened [{section}].{field}")
+          base_gate = base_cfg.get("main_gate", {})
+          cur_gate = cur_cfg.get("main_gate", {})
+          cval = cur_gate.get("allow_agent_ack")
+          if type(cval) is not bool or cval != base_gate.get("allow_agent_ack"):
+              raise SystemExit("maxwell.toml changed [main_gate].allow_agent_ack")
+          cval = cur_gate.get("ack_env_var")
+          if type(cval) is not str or not cval or cval != base_gate.get("ack_env_var"):
+              raise SystemExit("maxwell.toml changed [main_gate].ack_env_var")
+          cval = cur_cfg.get("disk", {}).get("build_dir")
+          if type(cval) is not str or not cval or cval != base_cfg.get("disk", {}).get("build_dir"):
+              raise SystemExit("maxwell.toml changed [disk].build_dir")
+          cval = cur_gate.get("checklist")
+          if type(cval) is not str or not cval.strip() or cval != base_gate.get("checklist"):
+              raise SystemExit("maxwell.toml changed [main_gate].checklist")
+
+          base_dag = base_cfg.get("code", {}).get("dag", {})
+          cur_dag = cur_cfg.get("code", {}).get("dag")
+          if not isinstance(cur_dag, dict) or base_dag.keys() - cur_dag.keys():
+              raise SystemExit("maxwell.toml invalid [code.dag] or missing modules")
+          for mod, base_edges in base_dag.items():
+              edges = cur_dag[mod]
+              if (not isinstance(edges, list) or not all(isinstance(edge, str) for edge in edges)
+                      or set(edges) != set(base_edges)):
+                  raise SystemExit(f"maxwell.toml changed [code.dag] edges for {mod}")
+          for mod in cur_dag.keys() - base_dag.keys():
+              if not isinstance(cur_dag[mod], list) or cur_dag[mod]:
+                  raise SystemExit(f"maxwell.toml new [code.dag] module {mod} must have an empty edge list")
+
+          base_checks = {c["name"]: c for c in base_cfg.get("custom_checks", [])}
+          cur_checks = {c["name"]: c for c in cur_cfg.get("custom_checks", [])}
+          for name, bchk in base_checks.items():
+              if cur_checks.get(name) != bchk:
+                  raise SystemExit(f"maxwell.toml removed or altered [[custom_checks]] {name}")
+
+          def entries(cfg, section, field, *, required=False):
+              sec = cfg.get(section, {})
+              if field not in sec:
+                  if required:
+                      raise SystemExit(f"maxwell.toml missing [{section}].{field}")
+                  return set()
+              vals = sec[field]
+              if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
+                  raise SystemExit(f"maxwell.toml expected a string list for [{section}].{field}")
+              return set(vals)
+
+          for section, field in (
+              ("code", "forbidden_tokens"), ("disk", "pycache_roots"),
+              ("main_gate", "protected_files"), ("docs", "path_scan_extra"),
+              ("code", "source_roots"), ("code", "extra_reference_roots"),
+              ("disk", "ephemeral_root_dirs"), ("main_gate", "branches"),
+          ):
+              base_set = entries(base_cfg, section, field)
+              if not base_set:
+                  continue
+              removed = base_set - entries(cur_cfg, section, field, required=True)
+              if removed:
+                  raise SystemExit(f"maxwell.toml removed from [{section}].{field}: {sorted(removed)}")
+          for section, field in (
+              ("code", "skip_dirs"), ("docs", "skip_dirs"), ("docs", "allowed_md"),
+              ("disk", "allowed_build_entries"),
+          ):
+              added = entries(cur_cfg, section, field) - entries(base_cfg, section, field)
+              if added:
+                  raise SystemExit(f"maxwell.toml added to [{section}].{field}: {sorted(added)}")
+          print("maxwell baseline and threshold guard passed")
+          PY
