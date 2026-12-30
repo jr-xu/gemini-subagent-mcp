@@ -495,6 +495,57 @@ private func testSidebarCoverage(_ check: Check) {
     let top = search()
     check(top.complete && top.scrolled && top.scrollBefore == 0.6 && readSidebarScrollPos(window) == 0,
           "V6-04 return to the top before confirming an empty sidebar")
+
+    // Converging scrollToTop handles virtualized sidebar bounce & sub-pixel epsilon cleanly.
+    check(isSidebarAtTop(0.0) && isSidebarAtTop(0.004) && !isSidebarAtTop(0.01) && !isSidebarAtTop(nil),
+          "sidebar top epsilon accepts near-zero and rejects non-top/nil")
+    let alreadyTop = convergeSidebarToTop(initialPos: 0.002, hasScrollBar: { true }, setTop: { false }, readPos: { 0.002 })
+    check(alreadyTop.ok && !alreadyTop.scrolled, "convergeSidebarToTop skips scroll when already within top epsilon")
+    var bounceSeq: [Double?] = [0.12, 0.03, 0.001]
+    var setCount = 0
+    let bounced = convergeSidebarToTop(
+        initialPos: 1.0,
+        hasScrollBar: { true },
+        setTop: { setCount += 1; return true },
+        readPos: { bounceSeq.isEmpty ? 0.0 : bounceSeq.removeFirst() },
+        maxAttempts: 5
+    )
+    check(bounced.ok && bounced.scrolled && setCount == 3 && bounced.detail == nil,
+          "convergeSidebarToTop retries through virtualized height bounce until top")
+    let stuck = convergeSidebarToTop(
+        initialPos: 1.0,
+        hasScrollBar: { true },
+        setTop: { true },
+        readPos: { 0.25 },
+        maxAttempts: 2
+    )
+    check(!stuck.ok && stuck.scrolled && stuck.detail == "pos=0.2500",
+          "convergeSidebarToTop reports exact stuck scroll position on failure")
+    let setFailed = convergeSidebarToTop(
+        initialPos: 0.8,
+        hasScrollBar: { true },
+        setTop: { false },
+        readPos: { 0.8 },
+        maxAttempts: 3
+    )
+    check(!setFailed.ok && !setFailed.scrolled && setFailed.detail == "set_top_failed@1",
+          "convergeSidebarToTop reports set_top_failed with attempt number")
+    let barGone = convergeSidebarToTop(
+        initialPos: 0.5,
+        hasScrollBar: { false },
+        setTop: { true },
+        readPos: { nil },
+        maxAttempts: 2
+    )
+    check(barGone.ok && barGone.scrolled, "convergeSidebarToTop succeeds if scrollbar disappears after jumping to top")
+    let nilWithBar = convergeSidebarToTop(
+        initialPos: nil,
+        hasScrollBar: { true },
+        setTop: { true },
+        readPos: { nil }
+    )
+    check(!nilWithBar.ok && nilWithBar.detail == "scroll_pos_nil_with_bar",
+          "convergeSidebarToTop fails when scroll position is nil while scrollbar exists")
     tree[bar, kAXValueAttribute] = 0.4 as NSNumber
     tree[item.element, kAXIdentifierAttribute] = item.id as NSString
     tree.onRead = { [unowned tree] el, attr in

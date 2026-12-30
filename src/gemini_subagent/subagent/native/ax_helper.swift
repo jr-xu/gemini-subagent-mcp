@@ -468,26 +468,43 @@ private func runMountedFreshConversation(_ axApp: AXUIElement, options: Options,
     defer {
         restoreSidebarScrollPosition(axApp, scrollBefore: scrollBefore, didScroll: didScroll)
     }
-    func scrollToTop(_ w: AXUIElement, from position: Double?) -> Bool {
-        guard let position else { return findSidebarVerticalScrollBar(w) == nil }
-        if position == 0 { return true }
-        guard setSidebarScrollPos(w, value: 0) else { return false }
-        didScroll = true
-        usleep(kSidebarScrollSettleUs)
-        return waitUntil(timeoutSec: kSidebarToggleTimeoutSec) {
-            guard let current = getMainWindow(axApp) else { return false }
-            return readSidebarScrollPos(current) == 0
-        }
+    func scrollToTop(_ w: AXUIElement, from position: Double?) -> (ok: Bool, detail: String?) {
+        let res = convergeSidebarToTop(
+            initialPos: position,
+            hasScrollBar: {
+                guard let current = getMainWindow(axApp) else { return true }
+                return findSidebarVerticalScrollBar(current) != nil
+            },
+            setTop: {
+                guard let current = getMainWindow(axApp) else { return false }
+                return setSidebarScrollPos(current, value: 0)
+            },
+            readPos: {
+                var observed: Double? = nil
+                _ = waitUntil(timeoutSec: 0.4, intervalMs: 50) {
+                    guard let current = getMainWindow(axApp) else { return false }
+                    observed = readSidebarScrollPos(current)
+                    return isSidebarAtTop(observed)
+                }
+                return observed
+            },
+            maxAttempts: 6,
+            settle: { usleep(kSidebarScrollSettleUs) }
+        )
+        if res.scrolled { didScroll = true }
+        return (res.ok, res.detail)
     }
 
     let before: Set<String>
     let priorSelection: Set<String>
     if let startPos = scrollBefore {
         if initialState.rows.isEmpty {
-            if startPos > 0 {
-                guard scrollToTop(initial, from: startPos),
+            if !isSidebarAtTop(startPos) {
+                let topRes = scrollToTop(initial, from: startPos)
+                guard topRes.ok,
                       let (_, topState) = readSidebarWithRetry(axApp, read: readVisibleSidebarState) else {
-                    return sidebarFailure("scroll_top_empty:\(lastAxReadFailureDetail ?? "unreadable")",
+                    let detail = topRes.detail ?? lastAxReadFailureDetail ?? "unreadable"
+                    return sidebarFailure("scroll_top_empty:\(detail)",
                                           "无法定位侧边栏顶部或读取会话列表")
                 }
                 initialState = topState
@@ -502,7 +519,7 @@ private func runMountedFreshConversation(_ axApp: AXUIElement, options: Options,
             var scanError: String? = nil
             let effectiveStartPos = didScroll ? 0.0 : startPos
             let complete = scanSidebarPositions { target in
-                if target == 0 && effectiveStartPos == 0 {
+                if target == 0 && isSidebarAtTop(effectiveStartPos) {
                     return Set(initialState.rows.map(\.id))
                 }
                 guard let w = getMainWindow(axApp), setSidebarScrollPos(w, value: target) else {
@@ -525,10 +542,14 @@ private func runMountedFreshConversation(_ axApp: AXUIElement, options: Options,
                 let reason = scanError ?? (axApiDisabled ? "api_disabled" : "full_scan_incomplete")
                 return sidebarFailure(reason, "无法完整枚举侧边栏会话列表")
             }
-            guard let afterScanWin = getMainWindow(axApp),
-                  scrollToTop(afterScanWin, from: readSidebarScrollPos(afterScanWin)),
+            guard let afterScanWin = getMainWindow(axApp) else {
+                return sidebarFailure("scroll_top_after_scan:no_window", "无法定位侧边栏顶部或读取会话列表")
+            }
+            let topRes = scrollToTop(afterScanWin, from: readSidebarScrollPos(afterScanWin))
+            guard topRes.ok,
                   let (_, topState) = readSidebarWithRetry(axApp, read: readVisibleSidebarState) else {
-                return sidebarFailure("scroll_top_after_scan:\(lastAxReadFailureDetail ?? "unreadable")",
+                let detail = topRes.detail ?? lastAxReadFailureDetail ?? "unreadable"
+                return sidebarFailure("scroll_top_after_scan:\(detail)",
                                       "无法定位侧边栏顶部或读取会话列表")
             }
             allIDs.formUnion(topState.rows.map(\.id))

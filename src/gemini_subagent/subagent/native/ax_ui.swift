@@ -570,6 +570,52 @@ func findSidebarVerticalScrollBar(_ mw: AXUIElement) -> AXUIElement? {
     }.match
 }
 
+let kSidebarScrollTopEpsilon = 0.005
+
+func isSidebarAtTop(_ position: Double?) -> Bool {
+    guard let position else { return false }
+    return position >= 0 && position <= kSidebarScrollTopEpsilon
+}
+
+// Converge to the top of a virtualized NSOutlineView/SwiftUI List: a single AXValue=0 jump from
+// the bottom can bounce to a non-zero offset as upper rows re-estimate their heights.
+func convergeSidebarToTop(
+    initialPos: Double?,
+    hasScrollBar: () -> Bool,
+    setTop: () -> Bool,
+    readPos: () -> Double?,
+    maxAttempts: Int = 6,
+    settle: () -> Void = {}
+) -> (ok: Bool, scrolled: Bool, lastPos: Double?, detail: String?) {
+    guard let start = initialPos else {
+        return hasScrollBar()
+            ? (false, false, nil, "scroll_pos_nil_with_bar")
+            : (true, false, nil, nil)
+    }
+    if isSidebarAtTop(start) {
+        return (true, false, start, nil)
+    }
+    var scrolled = false
+    var lastPos: Double? = start
+    for attempt in 1...max(1, maxAttempts) {
+        guard setTop() else {
+            return (false, scrolled, lastPos, "set_top_failed@\(attempt)")
+        }
+        scrolled = true
+        settle()
+        let pos = readPos()
+        lastPos = pos
+        if isSidebarAtTop(pos) {
+            return (true, scrolled, pos, nil)
+        }
+        if pos == nil && !hasScrollBar() {
+            return (true, scrolled, nil, nil)
+        }
+    }
+    let posStr = lastPos.map { String(format: "%.4f", $0) } ?? "nil"
+    return (false, scrolled, lastPos, "pos=\(posStr)")
+}
+
 func readSidebarScrollPos(_ mw: AXUIElement) -> Double? {
     guard let sb = findSidebarVerticalScrollBar(mw) else { return nil }
     return axDouble(sb, kAXValueAttribute)
@@ -631,14 +677,14 @@ func findSidebarConversationWithScroll(_ axApp: AXUIElement,
         return readSidebarWithRetry(axApp, read: { listSidebarConversations($0) })
     }
     var top = (window: window, state: items)
-    if let position, position > 0 {
+    if let position, !isSidebarAtTop(position) {
         guard let sample = scrollAndRead(0) else { return result }
         top = sample
     }
     if top.state.isEmpty {
         guard items.isEmpty else { return result }
         let reads = axReadFailures
-        result.complete = (!result.scrolled || readSidebarScrollPos(top.window) == 0) &&
+        result.complete = (!result.scrolled || isSidebarAtTop(readSidebarScrollPos(top.window))) &&
             sidebarVisibility(top.window) == .visible && !axApiDisabled && reads == axReadFailures
         return result
     }
