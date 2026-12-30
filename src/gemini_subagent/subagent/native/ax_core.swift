@@ -62,19 +62,13 @@ struct JSONResult: Codable {
     var in_progress: Bool?
     var needs_attention: Bool?
     var sidebar_needs_attention: Bool?
-    var sidebar_busy: Bool?
-    var has_stop_button: Bool?
-    var sidebar_desc: String?
     var continued: Bool?
     var stopped: Bool?
     var is_selected: Bool?
     var pending_tool_confirmation: String?
-    var pending_tool_card_excerpt: String?
     var dump: [String]?
     var tool_allowed: String?
     var ambiguous: Bool? = nil
-    var model_changed: Bool?
-    var available_models: [String]?
     var screen_locked: Bool?
     var display_asleep: Bool?
     var password_required: Bool?
@@ -191,11 +185,6 @@ func isAllowedMountRoot(_ path: String) -> Bool {
         trimmed.removeLast()
     }
     return !kBroadMountRoots.contains(trimmed.lowercased())
-}
-
-private func isExistingDirectory(_ path: String) -> Bool {
-    var isDir: ObjCBool = false
-    return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
 }
 
 func isUnaliasedExistingDirectory(_ rawPath: String) -> Bool {
@@ -357,9 +346,9 @@ func connectedFolderBookmarkDicts(in dict: NSDictionary, account: ActiveAccountR
         var out: [[String: Data]] = []
         let keys = (dict.allKeys as? [String] ?? []).sorted()
         for key in keys {
-            let isBookmarkKey = (key.count > kConnectedFoldersPlistKeySuffix.count && key.hasSuffix(kConnectedFoldersPlistKeySuffix))
-                || key == "connected_folders_bookmarks"
-            guard isBookmarkKey, let bms = dict[key] as? [String: Data] else { continue }
+            guard key.count > kConnectedFoldersPlistKeySuffix.count,
+                  key.hasSuffix(kConnectedFoldersPlistKeySuffix),
+                  let bms = dict[key] as? [String: Data] else { continue }
             out.append(bms)
         }
         return out
@@ -372,6 +361,13 @@ func readAuthorizedConnectedFolders(account: ActiveAccountResolution = resolveAc
           let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? NSDictionary
     else { return [] }
     var paths: Set<String> = []
+    let insertAuthorized: (String) -> Void = { rawPath in
+        guard isUnaliasedExistingDirectory(rawPath) else { return }
+        let p = canonicalPath(rawPath)
+        if isAllowedMountRoot(p) {
+            paths.insert(p)
+        }
+    }
 
     for bms in connectedFolderBookmarkDicts(in: dict, account: account) {
         for (_, data) in bms {
@@ -379,11 +375,7 @@ func readAuthorizedConnectedFolders(account: ActiveAccountResolution = resolveAc
             // URL(resolvingBookmarkData:) 消费 Gemini.app 应用沙盒扩展向 stderr 打印 sandbox_extension_consume failed: 22。
             if let vals = URL.resourceValues(forKeys: [.pathKey], fromBookmarkData: data),
                let rawPath = vals.path, !rawPath.isEmpty {
-                guard isUnaliasedExistingDirectory(rawPath) else { continue }
-                let p = canonicalPath(rawPath)
-                if isAllowedMountRoot(p) && isExistingDirectory(p) {
-                    paths.insert(p)
-                }
+                insertAuthorized(rawPath)
                 continue
             }
             var isStale = false
@@ -392,20 +384,8 @@ func readAuthorizedConnectedFolders(account: ActiveAccountResolution = resolveAc
                 options: [.withoutUI, .withoutMounting],
                 relativeTo: nil,
                 bookmarkDataIsStale: &isStale
-            ), !isStale, isUnaliasedExistingDirectory(url.path) {
-                let p = canonicalPath(url.path)
-                if isAllowedMountRoot(p) && isExistingDirectory(p) {
-                    paths.insert(p)
-                }
-            }
-        }
-    }
-    if customPlistEnvPath() != nil,
-       let testArr = dict["test_connected_folders"] as? [String] {
-        for raw in testArr {
-            let p = canonicalPath(raw)
-            if isAllowedMountRoot(p) {
-                paths.insert(p)
+            ), !isStale {
+                insertAuthorized(url.path)
             }
         }
     }
@@ -789,15 +769,31 @@ func findInContent(_ mw: AXUIElement, windowDepth: Int = 18,
     }
 }
 
+private func isPreferredComposerTextArea(_ el: AXUIElement, desc: String) -> Bool {
+    let normDesc = desc.replacingOccurrences(of: "’", with: "'").lowercased()
+    return desc.contains("分配任务") || desc.contains("接下来做什么") || desc.contains("问问") ||
+           normDesc.contains("assign") || normDesc.contains("ask") || normDesc.contains("what's next") ||
+           axString(el, kAXHelpAttribute).contains("Gemini")
+}
+
+private func isTaskModeComposerDescription(_ desc: String) -> Bool {
+    let lower = desc.lowercased()
+    return desc.contains("分配任务") || lower.contains("assign") || lower.contains("task")
+}
+
+private func isFolderButton(_ desc: String, id: String) -> Bool {
+    return (desc == "文件夹" || desc == "Folders" || desc == "Folder") &&
+        !id.hasPrefix("sidebar.conversation.")
+}
+
+private func isRemoveFolderButton(_ desc: String, help: String) -> Bool {
+    return help == "移除此选择" || help == "Remove this selection" || (desc == "移除" && help.contains("选择"))
+}
+
 func findComposerTextArea(_ mw: AXUIElement) -> AXUIElement? {
     let matchPreferred: (AXUIElement, String) -> Bool = { el, role in
         guard role == "AXTextArea" else { return false }
-        let desc = axString(el, kAXDescriptionAttribute)
-        let normDesc = desc.replacingOccurrences(of: "’", with: "'").lowercased()
-        let help = axString(el, kAXHelpAttribute)
-        return desc.contains("分配任务") || desc.contains("接下来做什么") || desc.contains("问问") ||
-               normDesc.contains("assign") || normDesc.contains("ask") || normDesc.contains("what's next") ||
-               help.contains("Gemini")
+        return isPreferredComposerTextArea(el, desc: axString(el, kAXDescriptionAttribute))
     }
     return findInContent(mw, windowDepth: 20, preferred: matchPreferred, fallback: { _, role in role == "AXTextArea" })
 }
@@ -821,9 +817,7 @@ func findSendButton(_ mw: AXUIElement) -> AXUIElement? {
 func findFolderButton(_ mw: AXUIElement) -> AXUIElement? {
     return searchContent(mw, windowDepth: 15) { el, role in
         guard role == "AXButton" else { return false }
-        let d = axString(el, kAXDescriptionAttribute)
-        return (d == "文件夹" || d == "Folders" || d == "Folder") &&
-            !axString(el, kAXIdentifierAttribute).hasPrefix("sidebar.conversation.")
+        return isFolderButton(axString(el, kAXDescriptionAttribute), id: axString(el, kAXIdentifierAttribute))
     }.match
 }
 
@@ -839,9 +833,7 @@ private func searchFolderChip(_ mw: AXUIElement, matches: (AXUIElement) -> Bool)
 
 func findRemoveFolderButton(_ mw: AXUIElement) -> (match: AXUIElement?, truncated: Bool) {
     return searchFolderChip(mw) { el in
-        let h = axString(el, kAXHelpAttribute)
-        let d = axString(el, kAXDescriptionAttribute)
-        return h == "移除此选择" || h == "Remove this selection" || (d == "移除" && h.contains("选择"))
+        isRemoveFolderButton(axString(el, kAXDescriptionAttribute), help: axString(el, kAXHelpAttribute))
     }
 }
 
@@ -867,19 +859,83 @@ func hasExactFolderChip(_ mw: AXUIElement, mount: String, roots: [String]? = nil
 }
 
 func isInTaskMode(_ mw: AXUIElement) -> Bool {
-    if findFolderButton(mw) != nil { return true }
-    if findRemoveFolderButton(mw).match != nil { return true }
-    if let ta = findComposerTextArea(mw) {
-        let d = axString(ta, kAXDescriptionAttribute)
-        if d.contains("分配任务") || d.lowercased().contains("assign") || d.lowercased().contains("task") {
-            return true
+    return withAXFailureTracking {
+        let failures = axReadFailures
+        let (root, maxDepth) = contentScope(mw, windowDepth: 20)
+        guard !axApiDisabled, failures == axReadFailures else { return false }
+        // Preserve windowDepth: 20 for composer lookup vs windowDepth: 15 for the 3 control checks.
+        let controlDepth = maxDepth - 5
+
+        func scan(_ scanRoot: AXUIElement, depthLimit: Int, checkControls: Bool) -> (
+            matched: Bool,
+            sawComposer: Bool,
+            truncated: Bool
+        ) {
+            var matched = false
+            var sawTaskModeButton = false
+            var sawPreferredComposer = false
+            var sawComposer = false
+            let truncated = walkAX(scanRoot, maxDepth: depthLimit) { node, depth in
+                let role = axString(node, kAXRoleAttribute)
+                guard !axApiDisabled, failures == axReadFailures else { return .stop }
+                if role == "AXOutline" { return .skipChildren }
+                if checkControls && depth <= controlDepth {
+                    if role == "AXButton" {
+                        let desc = axString(node, kAXDescriptionAttribute)
+                        let id = axString(node, kAXIdentifierAttribute)
+                        guard !axApiDisabled, failures == axReadFailures else { return .stop }
+                        if isFolderButton(desc, id: id) {
+                            matched = true
+                            return .stop
+                        }
+                        let help = axString(node, kAXHelpAttribute)
+                        guard !axApiDisabled, failures == axReadFailures else { return .stop }
+                        if isRemoveFolderButton(desc, help: help) {
+                            matched = true
+                            return .stop
+                        }
+                        if !sawTaskModeButton && id == "chat-input-mode-assign" {
+                            sawTaskModeButton = true
+                            if help.contains("切换到对话") || help.lowercased().contains("switch to chat") {
+                                matched = true
+                                return .stop
+                            }
+                        }
+                    } else if !sawTaskModeButton, axString(node, kAXIdentifierAttribute) == "chat-input-mode-assign" {
+                        sawTaskModeButton = true
+                        let help = axString(node, kAXHelpAttribute)
+                        guard !axApiDisabled, failures == axReadFailures else { return .stop }
+                        if help.contains("切换到对话") || help.lowercased().contains("switch to chat") {
+                            matched = true
+                            return .stop
+                        }
+                    }
+                }
+                if role == "AXTextArea", !sawPreferredComposer {
+                    sawComposer = true
+                    let desc = axString(node, kAXDescriptionAttribute)
+                    let preferred = isPreferredComposerTextArea(node, desc: desc)
+                    guard !axApiDisabled, failures == axReadFailures else { return .stop }
+                    if preferred {
+                        sawPreferredComposer = true
+                        if isTaskModeComposerDescription(desc) {
+                            matched = true
+                            return .stop
+                        }
+                    }
+                }
+                return .descend
+            }
+            return truncated ? (false, false, true) : (matched, sawComposer, false)
         }
-    }
-    if let btn = findTaskModeButton(mw) {
-        let h = axString(btn, kAXHelpAttribute)
-        if h.contains("切换到对话") || h.lowercased().contains("switch to chat") {
-            return true
+
+        let primary = scan(root, depthLimit: maxDepth, checkControls: true)
+        if primary.truncated { return false }
+        if primary.matched { return true }
+        if !primary.sawComposer && root !== mw {
+            let fallback = scan(mw, depthLimit: 20, checkControls: false)
+            return !fallback.truncated && fallback.matched
         }
+        return false
     }
-    return false
 }

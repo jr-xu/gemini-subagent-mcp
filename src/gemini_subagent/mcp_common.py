@@ -48,6 +48,10 @@ class RequestIdConflictError(ValueError):
         super().__init__(message)
         self.existing_task = existing_task
 
+    @property
+    def existing_task_id(self) -> str | None:
+        return (self.existing_task or {}).get("id")
+
 
 def utc_now_iso() -> str:
     """Return current UTC timestamp in millisecond ISO-8601 format."""
@@ -287,9 +291,6 @@ def validate_quarantined_workspaces(raw: Any) -> list[dict[str, Any]] | None:
     return list(raw)
 
 
-HEARTBEAT_KEYS = ("heartbeat_at", "last_heartbeat_at", "last_heartbeat", "heartbeat")
-
-
 def system_boot_epoch() -> float | None:
     """Return macOS boot time as Unix seconds when available."""
     if sys.platform != "darwin":
@@ -330,7 +331,7 @@ def compute_service_liveness(
     """Return heartbeat freshness and signed age, ignoring state from previous boots."""
     if not isinstance(state, Mapping) or not state:
         return False, None
-    stamp = parse_iso_utc(next((state[k] for k in HEARTBEAT_KEYS if state.get(k) not in (None, "")), None))
+    stamp = parse_iso_utc(state.get("heartbeat_at"))
     if stamp is None:
         return False, None
     now = now_utc or datetime.now(timezone.utc)
@@ -353,6 +354,22 @@ def clamp_env_int(name: str, default: int, low: int, high: int, *, env_map: Mapp
     except (TypeError, ValueError):
         value = default
     return max(low, min(value, high))
+
+
+DEFAULT_MCP_DB_BUSY_TIMEOUT_MS = 2000
+
+
+def mcp_db_busy_timeout_ms(
+    env_var: str,
+    remaining_seconds: float | None = None,
+    *,
+    env_map: Mapping[str, str] | None = None,
+) -> int:
+    """Return a bounded SQLite busy timeout in milliseconds for an MCP server call."""
+    base_ms = clamp_env_int(env_var, DEFAULT_MCP_DB_BUSY_TIMEOUT_MS, 100, 5000, env_map=env_map)
+    if remaining_seconds is None:
+        return base_ms
+    return max(100, min(base_ms, int(max(0.1, remaining_seconds) * 1000)))
 
 
 def none_to(default: _T) -> BeforeValidator:
@@ -387,19 +404,23 @@ def is_version_compatible(bridge_ver: str, worker_ver: Any) -> bool:
         return False
 
 
-def _normalize_darwin_system_prefix(path: Path) -> Path:
-    """Rewrite macOS SIP-protected root symlinks (/tmp, /var, /etc -> /private/...) safely."""
-    if sys.platform != "darwin" or not path.is_absolute():
-        return path
-    parts = path.parts
-    if len(parts) >= 2 and parts[1] in ("tmp", "var", "etc"):
-        root_link = f"/{parts[1]}"
-        try:
-            if os.path.islink(root_link) and os.readlink(root_link) == f"private/{parts[1]}":
-                return Path("/private", *parts[1:])
-        except OSError:
-            pass
-    return path
+def expand_darwin_system_alias(root_fd: int, parts: tuple[str, ...]) -> tuple[str, ...]:
+    """Expand macOS SIP-protected root symlinks (/var, /tmp, /etc -> /private/...) via pinned root_fd."""
+    if sys.platform != "darwin" or not parts or parts[0] not in ("var", "tmp", "etc"):
+        return parts
+    alias = parts[0]
+    try:
+        info = os.lstat(alias, dir_fd=root_fd)
+        if (
+            stat.S_ISLNK(info.st_mode)
+            and info.st_uid == 0
+            and not (info.st_mode & 0o022)
+            and os.readlink(alias, dir_fd=root_fd) == f"private/{alias}"
+        ):
+            return ("private", *parts)
+    except OSError:
+        pass
+    return parts
 
 
 @contextmanager
@@ -407,11 +428,11 @@ def _directory_fd(path: Path, *, create: bool = False, dir_fd: int | None = None
     """Pin each directory in turn so a symlink cannot redirect a later open or mkdir."""
     if ".." in path.parts or (dir_fd is not None and path.is_absolute()):
         raise OSError(f"Refusing directory traversal: {path}")
-    path = _normalize_darwin_system_prefix(path)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(path.anchor or ".", flags, dir_fd=dir_fd)
     try:
-        for part in path.parts[1:] if path.anchor else path.parts:
+        parts = expand_darwin_system_alias(fd, path.parts[1:]) if path.is_absolute() else path.parts
+        for part in parts:
             try:
                 child = os.open(part, flags, dir_fd=fd)
             except FileNotFoundError:
@@ -448,14 +469,12 @@ def ensure_private_dir(path: Path) -> Path:
     return path
 
 
-def _check_regular(
-    info: os.stat_result, path: Path, *, require_owner: bool = True, reject_group_world_writable: bool = False
-) -> None:
+def _check_regular(info: os.stat_result, path: Path, *, reject_group_world_writable: bool = False) -> None:
     if not stat.S_ISREG(info.st_mode):
         raise OSError(f"Refusing non-regular file: {path}")
     if info.st_nlink != 1:
         raise OSError(f"Refusing hardlinked or unlinked file: {path}")
-    if require_owner and info.st_uid != os.geteuid():
+    if info.st_uid != os.geteuid():
         raise OSError(f"Refusing file not owned by current user: {path}")
     if reject_group_world_writable and info.st_mode & 0o022:
         raise OSError(f"Refusing group/world-writable file: {path}")
@@ -491,17 +510,17 @@ def ensure_private_file(path: Path, *, create: bool = False) -> None:
     os.close(fd)
 
 
-_SQLITE_FILES_LOCK = threading.Lock()
+_SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 
 
 def ensure_sqlite_files_private(
     db_path: Path,
     *,
-    lock: threading.RLock | threading.Lock | None = None,
-    sidecars: tuple[str, ...] = ("-wal", "-shm"),
+    lock: threading.RLock | threading.Lock,
+    sidecars: tuple[str, ...] = _SQLITE_SIDECARS,
 ) -> None:
     """Tighten existing SQLite files, preserving POSIX locks on already-private inodes."""
-    with lock if lock is not None else _SQLITE_FILES_LOCK, ExitStack() as stack:
+    with lock, ExitStack() as stack:
         try:
             parent = stack.enter_context(_directory_fd(db_path.parent))
         except FileNotFoundError:
@@ -585,31 +604,62 @@ def _valid_basename(name: str) -> bool:
     )
 
 
-def unlink_private_files_in_dir(directory: Path, names: Iterable[str]) -> int:
-    """Remove owned regular files from a pinned, owned directory.
+def prune_private_files_in_dir(
+    directory: Path,
+    names: Iterable[str],
+    *,
+    dry_run: bool = False,
+    skip_unsafe: bool = True,
+) -> tuple[int, int]:
+    """Count or remove owned regular files from a pinned, owned directory.
 
-    Skip missing entries. Invalid basenames raise ValueError and unsafe files raise
-    OSError. Earlier successful removals are not rolled back.
+    Return (count, bytes). Skip missing entries. Invalid basenames raise ValueError.
+    Unsafe directories raise OSError; unsafe file entries are skipped when skip_unsafe
+    is True and raise OSError otherwise. Earlier successful removals are not rolled back.
     """
     if isinstance(names, (str, bytes)):
         raise ValueError("Expected an iterable of filenames")
     removed = 0
+    freed_bytes = 0
     with ExitStack() as stack:
         try:
             dir_fd = stack.enter_context(_directory_fd(directory))
         except FileNotFoundError:
-            return 0
+            return 0, 0
         if os.fstat(dir_fd).st_uid != os.geteuid():
             raise OSError(f"Refusing directory not owned by current user: {directory}")
         for name in names:
             if not _valid_basename(name):
                 raise ValueError(f"Invalid filename: {name!r}")
             try:
-                _check_regular(os.lstat(name, dir_fd=dir_fd), directory / name)
-                os.unlink(name, dir_fd=dir_fd)
+                info = os.lstat(name, dir_fd=dir_fd)
+                _check_regular(info, directory / name)
+                if not dry_run:
+                    os.unlink(name, dir_fd=dir_fd)
             except FileNotFoundError:
                 continue
+            except OSError:
+                if skip_unsafe:
+                    continue
+                raise
             removed += 1
+            freed_bytes += info.st_size
+    return removed, freed_bytes
+
+
+def unlink_private_files_in_dir(
+    directory: Path,
+    names: Iterable[str],
+    *,
+    dry_run: bool = False,
+    skip_unsafe: bool = False,
+) -> int:
+    """Remove owned regular files from a pinned, owned directory.
+
+    Skip missing entries. Invalid basenames raise ValueError and unsafe files raise
+    OSError unless skip_unsafe is True. Earlier successful removals are not rolled back.
+    """
+    removed, _ = prune_private_files_in_dir(directory, names, dry_run=dry_run, skip_unsafe=skip_unsafe)
     return removed
 
 
@@ -838,6 +888,146 @@ def copy_sqlite_files(source: Path, snapshot: Path, *, busy_timeout_ms: int) -> 
                 raise sqlite3.OperationalError(f"database is busy: {reason}")
             time.sleep(min(delay, remaining))
             delay = min(delay * 1.5, 0.05)
+
+
+def _verify_snapshot_subdirs(parent: int, verify_subdirs: Iterable[str]) -> None:
+    for subdir in verify_subdirs:
+        if not _valid_basename(subdir):
+            raise ValueError(f"Invalid subdirectory name: {subdir!r}")
+        try:
+            info = os.lstat(subdir, dir_fd=parent)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            raise OSError(f"Refusing symlinked {subdir} directory")
+
+
+def _open_readonly_snapshot_conn(snapshot: Path, timeout_ms: int) -> sqlite3.Connection:
+    conn = sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
+        conn.execute("PRAGMA query_only = ON")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def clone_sqlite_snapshot(
+    source: Path,
+    snapshot: Path,
+    *,
+    verify_subdirs: Iterable[str] = (),
+) -> bool:
+    """Clone a stable DB/WAL pair on APFS without opening the live SQLite files.
+
+    Returns True on a consistent clone, False when APFS clonefileat is unavailable or
+    unsupported, and raises BlockingIOError on transient contention for caller retries.
+    """
+    clone = _darwin_clonefileat()
+    if clone is None:
+        return False
+    for suffix in _SQLITE_SIDECARS:
+        if os.path.lexists(f"{snapshot}{suffix}"):
+            raise FileExistsError(f"Refusing stale SQLite snapshot sidecar: {snapshot}{suffix}")
+    try:
+        with _directory_fd(source.parent) as parent, ExitStack() as cleanup:
+            if os.fstat(parent).st_uid != os.geteuid():
+                raise OSError(f"Refusing directory not owned by current user: {source.parent}")
+            _verify_snapshot_subdirs(parent, verify_subdirs)
+
+            def signatures() -> dict[str, tuple[int, ...]]:
+                result: dict[str, tuple[int, ...]] = {}
+                for suffix in ("", *_SQLITE_SIDECARS):
+                    name = source.name + suffix
+                    try:
+                        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    except FileNotFoundError:
+                        if not suffix:
+                            raise
+                        continue
+                    if suffix and stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
+                        # A closing writer can unlink its WAL/SHM during the directory lookup.
+                        raise BlockingIOError(f"SQLite sidecar disappeared: {name}")
+                    result[suffix] = _sqlite_signature(info, source.with_name(name))
+                return result
+
+            before = signatures()
+            if "-journal" in before and before["-journal"][2]:
+                raise BlockingIOError("active rollback journal")
+            try:
+                cloned = _try_clone_pair(
+                    clone,
+                    source,
+                    source.with_name(source.name + "-wal"),
+                    snapshot,
+                    snapshot.with_name(snapshot.name + "-wal"),
+                    parent,
+                    before[""],
+                    before.get("-wal"),
+                    cleanup,
+                )
+            except OSError as exc:
+                if before != signatures():
+                    raise BlockingIOError("SQLite sidecars changed during snapshot") from exc
+                raise
+            if cloned is False or before != signatures():
+                raise BlockingIOError("SQLite files changed during snapshot")
+            if cloned is None:
+                return False
+            cleanup.pop_all()
+            return True
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(source) from exc
+
+
+@contextmanager
+def open_sqlite_snapshot_readonly(
+    path: Path,
+    *,
+    busy_timeout_ms: int,
+    verify_dirs: Iterable[Path] = (),
+    verify_subdirs: Iterable[str] = (),
+    tmp_prefix: str = "mcp-query-",
+) -> Iterator[sqlite3.Connection]:
+    """Yield a direct read-only SQLite connection on a temporary snapshot without :memory: backup."""
+    timeout = max(0, int(busy_timeout_ms))
+    for directory in verify_dirs:
+        with suppress(FileNotFoundError), _directory_fd(directory):
+            pass
+    if sys.platform == "darwin":
+        deadline = time.monotonic() + timeout / 1000
+        while True:
+            with tempfile.TemporaryDirectory(prefix=tmp_prefix) as tmp:
+                snapshot = Path(tmp) / path.name
+                try:
+                    cloned = clone_sqlite_snapshot(path, snapshot, verify_subdirs=verify_subdirs)
+                except BlockingIOError as exc:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise sqlite3.OperationalError(f"database is busy: {exc}") from exc
+                    time.sleep(min(0.005, remaining))
+                    continue
+                if not cloned:
+                    break
+                with closing(_open_readonly_snapshot_conn(snapshot, timeout)) as conn:
+                    yield conn
+                return
+    try:
+        with _directory_fd(path.parent) as parent:
+            if os.fstat(parent).st_uid != os.geteuid():
+                raise OSError(f"Refusing directory not owned by current user: {path.parent}")
+            _verify_snapshot_subdirs(parent, verify_subdirs)
+            info = os.lstat(path.name, dir_fd=parent)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(path) from exc
+    _check_regular(info, path)
+    with tempfile.TemporaryDirectory(prefix=tmp_prefix) as tmp:
+        snapshot = Path(tmp) / path.name
+        copy_sqlite_files(path, snapshot, busy_timeout_ms=timeout)
+        with closing(_open_readonly_snapshot_conn(snapshot, timeout)) as conn:
+            yield conn
 
 
 def connect_sqlite_readonly(

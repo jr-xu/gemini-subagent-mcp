@@ -302,20 +302,30 @@ def test_boot_epoch_sysctl(monkeypatch):
 NOW = datetime(2026, 4, 1, tzinfo=timezone.utc)
 
 
-@pytest.mark.parametrize("key", ["heartbeat_at", "last_heartbeat_at", "last_heartbeat", "heartbeat"])
 @pytest.mark.parametrize("age, fresh", [(-60.01, False), (-60, True), (1.26, True), (90, True), (90.01, False)])
-def test_liveness_window_before_rounding(key, age, fresh):
-    state = {key: (NOW - timedelta(seconds=age)).isoformat()}
+def test_liveness_window_before_rounding(age, fresh):
+    state = {"heartbeat_at": (NOW - timedelta(seconds=age)).isoformat()}
     assert common.compute_service_liveness(state, now_utc=NOW, boot_epoch=0) == (fresh, round(age, 1))
 
 
-@pytest.mark.parametrize("state", [None, {}, {"unknown": 1}, {"heartbeat_at": "bad", "heartbeat": NOW.isoformat()}])
+@pytest.mark.parametrize(
+    "state",
+    [
+        None,
+        {},
+        {"unknown": 1},
+        {"heartbeat_at": "bad", "heartbeat": NOW.isoformat()},
+        {"last_heartbeat_at": NOW.isoformat()},
+        {"last_heartbeat": NOW.isoformat()},
+        {"heartbeat": NOW.isoformat()},
+    ],
+)
 def test_missing_or_invalid_first_heartbeat(state):
     assert common.compute_service_liveness(state) == (False, None)
 
 
 def test_liveness_boot_grace_and_custom_limits(monkeypatch):
-    state = {"heartbeat": (NOW - timedelta(seconds=10)).isoformat()}
+    state = {"heartbeat_at": (NOW - timedelta(seconds=10)).isoformat()}
     boot = Mock(return_value=NOW.timestamp())
     monkeypatch.setattr(common, "system_boot_epoch", boot)
     assert common.compute_service_liveness(state, now_utc=NOW) == (False, 10)
@@ -426,7 +436,10 @@ def test_symlinked_directory_cannot_redirect_state(tmp_path):
     assert not (target / "nested").exists()
 
 
-@pytest.mark.parametrize("ensure", [common.ensure_private_file, common.ensure_sqlite_files_private])
+@pytest.mark.parametrize(
+    "ensure",
+    [common.ensure_private_file, lambda p: common.ensure_sqlite_files_private(p, lock=threading.Lock())],
+)
 def test_private_checks_reject_unsafe_parents_even_for_missing_files(tmp_path, ensure):
     real, alias, dangling = tmp_path / "real", tmp_path / "alias", tmp_path / "dangling"
     (real / "state").mkdir(parents=True)
@@ -444,7 +457,7 @@ def test_private_checks_reject_unsafe_parents_even_for_missing_files(tmp_path, e
 
 def test_sqlite_private_files_and_missing_sidecars_never_opened(tmp_path, monkeypatch):
     db = tmp_path / "queue.db"
-    files = [db, tmp_path / "queue.db-wal", tmp_path / "queue.db-shm"]
+    files = [db, tmp_path / "queue.db-wal", tmp_path / "queue.db-shm", tmp_path / "queue.db-journal"]
     for path in files:
         path.touch()
         path.chmod(0o600)
@@ -454,12 +467,13 @@ def test_sqlite_private_files_and_missing_sidecars_never_opened(tmp_path, monkey
         assert flags & os.O_DIRECTORY, f"unexpected file open: {name}"
         return original_open(name, flags, *args, **kwargs)
 
+    lock = threading.Lock()
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", directories_only)
-        common.ensure_sqlite_files_private(db)
+        common.ensure_sqlite_files_private(db, lock=lock)
         for path in reversed(files):
             path.unlink()
-            common.ensure_sqlite_files_private(db)
+            common.ensure_sqlite_files_private(db, lock=lock)
     assert not list(tmp_path.iterdir())
 
 
@@ -470,7 +484,7 @@ def test_sqlite_private_check_preserves_process_byte_range_locks(tmp_path):
             os.fchmod(stream.fileno(), 0o600)
             fcntl.lockf(stream, fcntl.LOCK_EX, 1)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(common.ensure_sqlite_files_private, db).result(timeout=5)
+            pool.submit(common.ensure_sqlite_files_private, db, lock=threading.Lock()).result(timeout=5)
         # POSIX record locks are process-wide. Only a separate process can probe them.
         code = """
 import errno, fcntl, sys
@@ -510,12 +524,12 @@ def test_sqlite_tightens_only_selected_files_under_supplied_lock(tmp_path, monke
     with monkeypatch.context() as patch:
         patch.setattr(os, "lstat", checked_lstat)
         patch.setattr(os, "fchmod", checked_repair)
-        common.ensure_sqlite_files_private(db, lock=lock)
+        common.ensure_sqlite_files_private(db, lock=lock, sidecars=("-wal", "-shm"))
     assert not lock.locked()
     assert repaired == [path.stat().st_ino for path in (db, wal, shm)]
     assert _mode(db) == _mode(wal) == _mode(shm) == 0o600
     assert _mode(journal) == 0o644
-    common.ensure_sqlite_files_private(db, lock=threading.RLock(), sidecars=("-journal",))
+    common.ensure_sqlite_files_private(db, lock=threading.RLock())
     assert _mode(journal) == 0o600
     assert all(path.read_bytes() == b"keep" for path in (db, wal, shm, journal))
 
@@ -540,12 +554,12 @@ def test_sqlite_tightening_pins_parent_across_rename(tmp_path, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "lstat", swap_parent)
-        common.ensure_sqlite_files_private(db)
+        common.ensure_sqlite_files_private(db, lock=threading.Lock())
     assert _mode(db) == 0o644
     assert _mode(moved / db.name) == _mode(moved / "queue.db-wal") == 0o600
 
 
-@pytest.mark.parametrize("suffix", ["", "-wal", "-shm"])
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo", "foreign"])
 def test_sqlite_rejects_unsafe_private_entries(tmp_path, monkeypatch, suffix, kind):
     target = tmp_path / "target"
@@ -564,7 +578,7 @@ def test_sqlite_rejects_unsafe_private_entries(tmp_path, monkeypatch, suffix, ki
         monkeypatch.setattr(os, "geteuid", Mock(return_value=os.geteuid() + 1))
     monkeypatch.setattr(os, "fchmod", Mock(side_effect=AssertionError("unsafe chmod")))
     with pytest.raises(OSError):
-        common.ensure_sqlite_files_private(db)
+        common.ensure_sqlite_files_private(db, lock=threading.Lock())
     assert target.read_bytes() == b"unchanged"
     assert _mode(target) == 0o600
 
@@ -698,18 +712,36 @@ def test_read_rejects_bad_or_oversized_json(tmp_path, data):
     assert common.read_private_json(path) is None
 
 
-def test_liveness_skips_none_or_empty_earlier_key():
+def test_liveness_ignores_legacy_heartbeat_keys():
     state = {"heartbeat_at": None, "last_heartbeat_at": "", "heartbeat": (NOW - timedelta(seconds=5)).isoformat()}
-    assert common.compute_service_liveness(state, now_utc=NOW, boot_epoch=0) == (True, 5.0)
+    assert common.compute_service_liveness(state, now_utc=NOW, boot_epoch=0) == (False, None)
 
 
-def test_darwin_tmp_prefix_and_sentinel_and_request_id(tmp_path):
+def test_darwin_tmp_prefix_and_sentinel_and_request_id(tmp_path, monkeypatch):
     if sys.platform == "darwin":
-        assert common._normalize_darwin_system_prefix(Path("/tmp/probe")) == Path("/private/tmp/probe")
+        root_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            assert common.expand_darwin_system_alias(root_fd, ("tmp", "probe")) == ("private", "tmp", "probe")
+            assert common.expand_darwin_system_alias(root_fd, ("var", "folders")) == ("private", "var", "folders")
+            assert common.expand_darwin_system_alias(root_fd, ("Users", "probe")) == ("Users", "probe")
+        finally:
+            os.close(root_fd)
         probe = tmp_path / "probe"
         assert common.ensure_private_dir(probe) == probe
         common.write_private_json(probe / "s.json", {"k": 1}, indent=2)
         assert common.read_private_json(probe / "s.json") == {"k": 1}
+    # Hardened root-alias checks reject non-root or group/world-writable symlinks and non-darwin platforms.
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "darwin")
+        patch.setattr(os, "readlink", lambda name, *, dir_fd: f"private/{name}")
+        patch.setattr(os, "lstat", lambda name, *, dir_fd: SimpleNamespace(st_mode=stat.S_IFLNK | 0o755, st_uid=0))
+        assert common.expand_darwin_system_alias(0, ("tmp", "x")) == ("private", "tmp", "x")
+        patch.setattr(os, "lstat", lambda name, *, dir_fd: SimpleNamespace(st_mode=stat.S_IFLNK | 0o755, st_uid=501))
+        assert common.expand_darwin_system_alias(0, ("tmp", "x")) == ("tmp", "x")
+        patch.setattr(os, "lstat", lambda name, *, dir_fd: SimpleNamespace(st_mode=stat.S_IFLNK | 0o775, st_uid=0))
+        assert common.expand_darwin_system_alias(0, ("tmp", "x")) == ("tmp", "x")
+        patch.setattr(sys, "platform", "linux")
+        assert common.expand_darwin_system_alias(0, ("tmp", "x")) == ("tmp", "x")
     # Sentinel checks
     sent = tmp_path / "ax_check.request"
     assert common.consume_private_sentinel(tmp_path, "ax_check.request") is False
@@ -1711,3 +1743,130 @@ def test_copy_sqlite_files_apfs_clone_retries_mutation_and_rejects_symlink_swap(
         with pytest.raises(OSError, match="Unsafe SQLite clone"):
             common.copy_sqlite_files(source, dest2, busy_timeout_ms=0)
     assert not os.path.lexists(dest2)
+
+
+def test_request_id_conflict_error_existing_task_id_property():
+    assert common.RequestIdConflictError("conflict", existing_task={"id": "t_1"}).existing_task_id == "t_1"
+    assert common.RequestIdConflictError("conflict", existing_task={}).existing_task_id is None
+    assert common.RequestIdConflictError("conflict").existing_task_id is None
+
+
+def test_mcp_db_busy_timeout_ms():
+    assert common.mcp_db_busy_timeout_ms("TEST_BUSY", env_map={}) == 2000
+    assert common.mcp_db_busy_timeout_ms("TEST_BUSY", env_map={"TEST_BUSY": "50"}) == 100
+    assert common.mcp_db_busy_timeout_ms("TEST_BUSY", env_map={"TEST_BUSY": "99999"}) == 5000
+    assert common.mcp_db_busy_timeout_ms("TEST_BUSY", 0.5, env_map={"TEST_BUSY": "2000"}) == 500
+    assert common.mcp_db_busy_timeout_ms("TEST_BUSY", 0.01, env_map={"TEST_BUSY": "2000"}) == 100
+    assert common.mcp_db_busy_timeout_ms("TEST_BUSY", -3.0, env_map={"TEST_BUSY": "2000"}) == 100
+    assert common.mcp_db_busy_timeout_ms("TEST_BUSY", 10.0, env_map={"TEST_BUSY": "1500"}) == 1500
+
+
+def test_prune_and_unlink_private_files_dry_run_and_skip_unsafe(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    a = logs / "a.log"
+    b = logs / "b.log"
+    a.write_bytes(b"hello")
+    b.write_bytes(b"world!")
+    outside = tmp_path / "outside.log"
+    outside.write_bytes(b"precious")
+    bad = logs / "bad.log"
+    bad.symlink_to(outside)
+
+    # dry_run counts safe files and bytes without removing anything; skip_unsafe skips symlinks.
+    assert common.prune_private_files_in_dir(logs, ["a.log", "bad.log", "missing.log", "b.log"], dry_run=True) == (2, 11)
+    assert common.unlink_private_files_in_dir(logs, ["a.log", "bad.log", "b.log"], dry_run=True, skip_unsafe=True) == 2
+    assert a.exists() and b.exists() and bad.is_symlink()
+
+    # Live prune with skip_unsafe=True removes only safe entries and leaves symlink target intact.
+    assert common.prune_private_files_in_dir(logs, ["a.log", "bad.log", "missing.log", "b.log"]) == (2, 11)
+    assert not a.exists() and not b.exists()
+    assert bad.is_symlink() and outside.read_bytes() == b"precious"
+
+
+def test_open_sqlite_snapshot_readonly_direct_query_and_toctou_checks(tmp_path, monkeypatch):
+    path = tmp_path / "queue.db"
+    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+        common.enable_sqlite_wal(writer, busy_timeout_ms=100)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE queue(id)")
+        writer.execute("INSERT INTO queue VALUES (1)")
+        before = dir_snapshot(tmp_path)
+
+        opened_uris = []
+        real_connect = sqlite3.connect
+
+        def spy_connect(target, *args, **kwargs):
+            assert target != ":memory:", "direct-query snapshot must not perform :memory: backup"
+            opened_uris.append(target)
+            return real_connect(target, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", spy_connect)
+            with common.open_sqlite_snapshot_readonly(
+                path, busy_timeout_ms=150, verify_dirs=[tmp_path / "logs"], verify_subdirs=("logs",)
+            ) as conn:
+                assert not isinstance(conn, common.SnapshotConnection)
+                assert conn.row_factory is sqlite3.Row
+                assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+                assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 150
+                assert [r["id"] for r in conn.execute("SELECT id FROM queue")] == [1]
+                assert dir_snapshot(tmp_path) == before
+                writer.execute("INSERT INTO queue VALUES (2)")
+                assert [r["id"] for r in conn.execute("SELECT id FROM queue")] == [1]
+        assert len(opened_uris) == 1 and opened_uris[0].endswith("?mode=ro")
+
+        # Fallback non-darwin path also uses direct ?mode=ro without :memory: backup.
+        opened_uris.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "platform", "linux")
+            patch.setattr(sqlite3, "connect", spy_connect)
+            with common.open_sqlite_snapshot_readonly(path, busy_timeout_ms=100, verify_subdirs=("logs",)) as conn:
+                assert [r["id"] for r in conn.execute("SELECT id FROM queue")] == [1, 2]
+        assert len(opened_uris) == 1 and opened_uris[0].endswith("?mode=ro")
+
+    # Symlinked parent, verify_dirs, or verify_subdirs are rejected; missing DB raises FileNotFoundError.
+    with pytest.raises(FileNotFoundError) as exc:
+        with common.open_sqlite_snapshot_readonly(tmp_path / "missing.db", busy_timeout_ms=0):
+            pass
+    assert exc.value.args == (tmp_path / "missing.db",)
+
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path)
+    with pytest.raises(OSError):
+        with common.open_sqlite_snapshot_readonly(alias / "queue.db", busy_timeout_ms=0):
+            pass
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tmp_path / "logs").symlink_to(outside)
+    with pytest.raises(OSError, match="symlinked logs directory"):
+        with common.open_sqlite_snapshot_readonly(path, busy_timeout_ms=0, verify_subdirs=("logs",)):
+            pass
+    with pytest.raises(OSError):
+        with common.open_sqlite_snapshot_readonly(path, busy_timeout_ms=0, verify_dirs=[tmp_path / "logs"]):
+            pass
+
+
+@pytest.mark.parametrize("err", [errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS])
+def test_clone_sqlite_snapshot_fallback_and_stale_sidecar(tmp_path, monkeypatch, err):
+    source, dest = tmp_path / "bus.db", tmp_path / "snap.db"
+    source.write_bytes(b"db")
+    (tmp_path / "bus.db-wal").write_bytes(b"wal")
+    calls = []
+
+    def clone(parent, name, dest_fd, target, flags):
+        calls.append(name)
+        if name == b"bus.db":
+            Path(os.fsdecode(target)).write_bytes(b"db")
+            return 0
+        ctypes.set_errno(err)
+        return -1
+
+    monkeypatch.setattr(common, "_darwin_clonefileat", lambda: clone)
+    assert common.clone_sqlite_snapshot(source, dest, verify_subdirs=("logs",)) is False
+    assert calls == [b"bus.db", b"bus.db-wal"]
+    assert not dest.exists()
+
+    (tmp_path / "snap.db-wal").write_bytes(b"stale")
+    with pytest.raises(FileExistsError):
+        common.clone_sqlite_snapshot(source, dest)

@@ -28,14 +28,16 @@ from gemini_subagent.mcp_common import (
     is_version_compatible,
     json_list_result,
     json_result,
+    mcp_db_busy_timeout_ms,
     none_to,
     normalize_allowed_roots,
+    paths_overlap,
     validate_quarantined_workspaces,
     validate_utf8_text,
 )
 
-SERVER_INSTRUCTIONS = """\
-Host macOS shell command runner (gemini-bus v2.1.0).
+SERVER_INSTRUCTIONS = f"""\
+Host macOS shell command runner (gemini-bus v{__version__}).
 - Use run_host_command for host tests, builds, linters, package managers, gh CLI, and host scripts.
 - Keep native file tools for reading/editing files and official MCPs for what they cover.
 - When output is truncated or fails, call read_task_output with next_read instead of re-running.
@@ -44,16 +46,9 @@ Host macOS shell command runner (gemini-bus v2.1.0).
 """
 
 PROMPT_PREVIEW_CHARS = 120
-DEFAULT_MCP_DB_BUSY_TIMEOUT_MS = 2000
+_MCP_DB_BUSY_TIMEOUT_ENV = "GEMINI_BUS_MCP_DB_BUSY_TIMEOUT_MS"
 
 _T = TypeVar("_T")
-
-
-def _mcp_db_busy_timeout_ms(remaining_seconds: float | None = None) -> int:
-    base_ms = clamp_env_int("GEMINI_BUS_MCP_DB_BUSY_TIMEOUT_MS", DEFAULT_MCP_DB_BUSY_TIMEOUT_MS, 100, 5000)
-    if remaining_seconds is not None:
-        return max(100, min(base_ms, int(max(0.1, remaining_seconds) * 1000)))
-    return base_ms
 
 
 async def _run_db(
@@ -63,7 +58,7 @@ async def _run_db(
     **kwargs: Any,
 ) -> _T:
     """Run a blocking SQLite operation off the asyncio event loop with bounded busy_timeout."""
-    ms = busy_timeout_ms if busy_timeout_ms is not None else _mcp_db_busy_timeout_ms()
+    ms = busy_timeout_ms if busy_timeout_ms is not None else mcp_db_busy_timeout_ms(_MCP_DB_BUSY_TIMEOUT_ENV)
 
     def _call() -> _T:
         with db.db_busy_timeout(ms):
@@ -106,7 +101,6 @@ def _configure_logging(*, attach_file: bool = False) -> None:
 logger = logging.getLogger(__name__)
 mcp = FastMCP("gemini-bus", instructions=SERVER_INSTRUCTIONS)
 mcp._mcp_server.version = __version__
-_compute_worker_liveness = compute_service_liveness
 
 
 def _db_error_response(op: str, exc: Exception) -> dict[str, Any]:
@@ -147,7 +141,7 @@ def _find_matching_quarantine(
             continue
         try:
             canon_ws = db.canonicalize_cwd(ws)
-            if env.paths_overlap(canon_ws, canon):
+            if paths_overlap(canon_ws, canon):
                 return item
         except (ValueError, OSError, UnicodeError):
             continue
@@ -158,7 +152,7 @@ def _read_quarantined_workspaces(
     state: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Return quarantine entries and whether the current state is unknown."""
-    with db.db_busy_timeout(_mcp_db_busy_timeout_ms(0.5)):
+    with db.db_busy_timeout(mcp_db_busy_timeout_ms(_MCP_DB_BUSY_TIMEOUT_ENV, 0.5)):
         raw = db.list_quarantined_workspaces_readonly()
     if raw == [] and not os.path.lexists(db.get_db_path()):
         cached = db.read_host_state() if state is None else state
@@ -172,7 +166,7 @@ def _build_hint(task: dict[str, Any], next_read: dict[str, Any] | None) -> str |
     default_wait = _default_wait_seconds()
     if status == "pending":
         state = db.read_host_state()
-        worker_alive, _ = _compute_worker_liveness(state)
+        worker_alive, _ = compute_service_liveness(state)
         if not worker_alive:
             return "Worker appears offline or stale. Run `gemini-subagent doctor` or `gemini-subagent restart`."
         raw_ws = task.get("workspace_key")
@@ -231,13 +225,13 @@ async def _run_host_command_impl(
             timeout_seconds=timeout_seconds,
             queue_ttl_seconds=_explicit_queue_ttl(),
             request_id=request_id or None,
-            busy_timeout_ms=_mcp_db_busy_timeout_ms(safe_wait if safe_wait > 0 else None),
+            busy_timeout_ms=mcp_db_busy_timeout_ms(_MCP_DB_BUSY_TIMEOUT_ENV, safe_wait if safe_wait > 0 else None),
         )
     except db.RequestIdConflictError as exc:
         return (
             {
                 "error": "request_id_conflict",
-                "existing_task_id": (exc.existing_task or {}).get("id"),
+                "existing_task_id": exc.existing_task_id,
                 "message": str(exc),
             },
             True,
@@ -342,7 +336,7 @@ async def _get_task_status_until(task_id: str, *, deadline: float | None) -> tup
         task = await _run_db(
             db.get_task,
             task_id,
-            busy_timeout_ms=_mcp_db_busy_timeout_ms(remaining),
+            busy_timeout_ms=mcp_db_busy_timeout_ms(_MCP_DB_BUSY_TIMEOUT_ENV, remaining),
         )
         while deadline is not None and task is not None and task["status"] in ("pending", "running"):
             remaining = deadline - time.monotonic()
@@ -355,7 +349,7 @@ async def _get_task_status_until(task_id: str, *, deadline: float | None) -> tup
             task = await _run_db(
                 db.get_task,
                 task_id,
-                busy_timeout_ms=_mcp_db_busy_timeout_ms(rem_after_sleep),
+                busy_timeout_ms=mcp_db_busy_timeout_ms(_MCP_DB_BUSY_TIMEOUT_ENV, rem_after_sleep),
             )
     except (sqlite3.Error, OSError) as exc:
         if isinstance(exc, sqlite3.OperationalError) and is_db_busy_error(exc):
@@ -376,7 +370,9 @@ async def _get_task_status_until(task_id: str, *, deadline: float | None) -> tup
     evidence = task.get("evidence") if isinstance(task.get("evidence"), dict) else None
     next_read = evidence.get("next_read") if evidence and isinstance(evidence.get("next_read"), dict) else None
     try:
-        hint = await _run_db(_build_hint, task, next_read, busy_timeout_ms=_mcp_db_busy_timeout_ms(0.5))
+        hint = await _run_db(
+            _build_hint, task, next_read, busy_timeout_ms=mcp_db_busy_timeout_ms(_MCP_DB_BUSY_TIMEOUT_ENV, 0.5)
+        )
     except Exception as exc:
         logger.warning("Failed building hint for task %s: %s", task["id"], exc)
         hint = None
@@ -518,7 +514,6 @@ def _list_tasks_sync(limit: int, status: str, cwd: str, workspace: str = "") -> 
         add_optional_fields(
             item,
             {
-                "kind": t.get("kind") if t.get("kind") not in (None, "shell") else None,
                 "exit_code": t.get("exit_code"),
                 "elapsed_seconds": db.task_elapsed_seconds(t),
                 "output_lines": t.get("output_lines"),
@@ -565,7 +560,7 @@ def _get_host_info_sync(cwd: str, include_path: bool) -> tuple[dict[str, Any], b
 
     state = db.read_host_state()
     state_valid = isinstance(state, dict)
-    worker_alive, hb_age = _compute_worker_liveness(state if state_valid else None)
+    worker_alive, hb_age = compute_service_liveness(state if state_valid else None)
     host_path = state.get("path") if state_valid and isinstance(state.get("path"), str) else None
     worker_version = state.get("worker_version") if state_valid else None
     raw_roots = state.get("allowed_roots") if state_valid else None
@@ -658,8 +653,7 @@ def main() -> None:
     _configure_logging(attach_file=True)
     logger.info("Starting gemini-bus-mcp v%s (pid=%s, bus_dir=%s)", __version__, os.getpid(), db.get_bus_dir())
     try:
-        # A read-only MCP session must not upgrade a live legacy worker's database.
-        # The first queue write initializes or migrates it transactionally.
+        # Keep startup read-only; the first queue write initializes bus.db transactionally.
         mcp.run(transport="stdio")
     except Exception:
         logger.exception("Fatal error in gemini-bus-mcp")

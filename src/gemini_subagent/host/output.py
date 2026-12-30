@@ -62,9 +62,9 @@ FOOTER = re.compile(
     rb"status: \w+\n"
     rb"exit_code: (?:-?\d+|None)\n"
     rb"(?:note: [^\n]+\n)?"
-    rb"(?:output_lines: \d+\n)?"
-    rb"(?:log_bytes: \d+\n)?"
-    rb"(?:log_capped: (?:true|false)\n)?"
+    rb"output_lines: \d+\n"
+    rb"log_bytes: \d+\n"
+    rb"log_capped: (?:true|false)\n"
     rb"\Z"
 )
 
@@ -440,14 +440,14 @@ class BoundedLogWriter:
         """Build a bounded character-budgeted summary with optional structured evidence."""
         budget = SUCCESS_SUMMARY_CHARS if status == "done" else FAILURE_SUMMARY_CHARS
         with self._lock:
+            readable_lines = self._disk_lines + (1 if self._disk_partial else 0)
             log_warn = "Log unavailable or incomplete.\n" if self.log_failed else ""
             cap_warn = (
-                f"[log capped at {self.log_bytes} bytes; {self._disk_lines + (1 if self._disk_partial else 0)} readable lines on disk]\n"
+                f"[log capped at {self.log_bytes} bytes; {readable_lines} readable lines on disk]\n"
                 if self.log_capped
                 else ""
             )
             prefix = log_warn + cap_warn + (f"{reason}\n" if reason else "")
-            readable_lines = self._disk_lines + (1 if self._disk_partial else 0)
             can_read_back = not self.log_failed and readable_lines > 0
 
             if not self.log_capped and not self._full_overflow:

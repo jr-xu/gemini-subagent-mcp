@@ -22,7 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import dir_snapshot, quarantine, wait_until
+from conftest import dir_snapshot, list_pool_entries, quarantine, wait_until
 
 from gemini_subagent.host import db as host
 from gemini_subagent.host import env as host_env
@@ -146,8 +146,6 @@ def fake_ax(root, args):
                     in_progress=True,
                     mount_dir=str(mount),
                     needs_attention=plan.get("needs_attention", False),
-                    has_stop_button=True,
-                    sidebar_busy=True,
                 )
         if cmd == "continue-conv" and plan.get("continue_error"):
             return reply(plan["continue_error"], error="before send", continued=False)
@@ -368,14 +366,14 @@ def test_handoff_done_recheck(offline):
     assert brief.read_text() == "hello"
     assert stat.S_IMODE(brief.stat().st_mode) == 0o600
     assert driver.touch_alive_file(directory).read_text().strip()
-    assert not driver.check_result_done(offline.repo, tid)[0]
+    assert not db.check_result_done(offline.repo, tid)[0]
     result.write_text("partial\n **`DONE`** \t\r\n\n")
-    done, detail, _ = driver.check_result_done(offline.repo, tid)
+    done, detail, _ = db.check_result_done(offline.repo, tid)
     assert done and detail == "DONE"
     result.write_text("DONE\nstill writing")
-    assert not driver.check_result_done(offline.repo, tid)[0]
+    assert not db.check_result_done(offline.repo, tid)[0]
     result.write_bytes(b"a" * (2 * 1024 * 1024 - 5) + b"\nDONE\nmore")
-    assert not driver.check_result_done(offline.repo, tid)[0]
+    assert not db.check_result_done(offline.repo, tid)[0]
     with pytest.raises(ValueError):
         driver.prepare_task_dir(offline.repo, "../../outside", "no")
 
@@ -394,7 +392,7 @@ def test_no_symlink_handoff(offline, link):
         with pytest.raises(OSError):
             driver.prepare_task_dir(redirected, tid, "must not write")
         assert brief.read_text() == "private"
-        assert not driver.check_result_done(redirected, tid)[0]
+        assert not db.check_result_done(redirected, tid)[0]
         return
     directory = offline.repo / ".gemini-task" / tid
     secret = offline.root / "secret"
@@ -407,7 +405,7 @@ def test_no_symlink_handoff(offline, link):
     target.parent.mkdir(parents=True, exist_ok=True)
     target.symlink_to(secret)
     if link == "result.md":
-        done, _, text = driver.check_result_done(offline.repo, tid)
+        done, _, text = db.check_result_done(offline.repo, tid)
         assert not done and not text
         with pytest.raises(OSError):
             driver.prepare_task_dir(offline.repo, tid, "must not write")
@@ -584,7 +582,7 @@ def test_dispatch_build_or_spawn_error_is_definitely_unsent(offline, monkeypatch
     tid = offline.enqueue()
     with offline.run():
         wait_task(tid, status="failed", exit_code=code, ax_invoked_at=None)
-    assert not offline.calls("conv-status") and not db.list_pool_entries()
+    assert not offline.calls("conv-status") and not list_pool_entries()
 
 
 @pytest.mark.parametrize("code", [0, 10, 11, 13, 14, 124, 127])
@@ -599,7 +597,7 @@ def test_cancel_during_confirmed_unsent_fresh_dispatch(offline, monkeypatch, cod
     monkeypatch.setattr(ax_client, "dispatch_prompt", fail_before_send)
     with offline.run():
         wait_task(tid, status="cancelled", exit_code=130, ax_invoked_at=None, redispatch_count=0)
-    assert not offline.calls("stop-conv") and not db.list_pool_entries()
+    assert not offline.calls("stop-conv") and not list_pool_entries()
 
 
 @pytest.mark.parametrize(
@@ -981,7 +979,7 @@ def test_recovery_disk_done_before_cancel_or_deadline(offline):
     with offline.run():
         wait_task(tid, status="done", exit_code=0)
     assert not [e for e in offline.calls() if e["cmd"] != "check"]
-    (lease,) = db.list_pool_entries()
+    (lease,) = list_pool_entries()
     assert lease["status"] == "idle" and lease["task_id"] is None
 
 
@@ -1008,7 +1006,7 @@ def test_recovery_running_adopted_with_persisted_counters(offline, monkeypatch):
     with offline.run(attention_poll_fast_sec=0.1):
         wait_until(lambda: db.get_subagent_task(tid)["app_checked_at"])
         wait_until(lambda: db.read_daemon_state()["ax_latency_median_sec"] > 0)
-        (adopted,) = db.list_pool_entries()
+        (adopted,) = list_pool_entries()
         assert adopted["task_id"] == tid and adopted["status"] == "busy"
         wait_task(tid, app_state="working", continue_count=4, extended_count=1, auto_approvals_count=3)
         write_done(tid)
@@ -1052,7 +1050,7 @@ def test_recover_fenced_followup_with_only_target_id(offline, outcome, status, e
     if outcome == "cancel":
         db.request_cancel_subagent_task(tid)
     elif outcome == "oversized":
-        result.write_bytes(b"x" * (driver.MAX_RESULT_BYTES + 1))
+        result.write_bytes(b"x" * (db.MAX_RESULT_BYTES + 1))
     else:
         write_done(tid)
 
@@ -1302,7 +1300,7 @@ def test_cancel_overtakes_queued_dispatch_and_releases_lease(offline):
         "stop-conv",
         "resolve-mount",
     ]
-    lease = next(e for e in db.list_pool_entries() if e["conv_id"] == "c1")
+    lease = next(e for e in list_pool_entries() if e["conv_id"] == "c1")
     assert lease["status"] == "idle" and lease["task_id"] is None
 
 
@@ -1319,17 +1317,13 @@ def test_external_ax_lock_does_not_block_scheduler(offline):
             wait_task(tid, status="running")
 
 
-def test_direct_ax_lock_waits_but_scheduler_can_requeue(offline, monkeypatch):
+def test_ax_lock_nonblocking_requeue_and_acquire(offline):
     path = db.get_ax_lock_path()
     with path.open("r+") as owner:
         fcntl.flock(owner, fcntl.LOCK_EX)
         with pytest.raises(BlockingIOError):
-            _open_lock(path, blocking=False)
-
-        def release_owner(delay):
-            fcntl.flock(owner, fcntl.LOCK_UN)
-
-        monkeypatch.setattr(time, "sleep", release_owner)
+            _open_lock(path)
+        fcntl.flock(owner, fcntl.LOCK_UN)
         with _open_lock(path) as lock:
             assert path.read_text().strip() == str(os.getpid())
             with pytest.raises(BlockingIOError):
@@ -1606,7 +1600,7 @@ def test_done_waits_for_inflight_write_and_keeps_lease_through_stop(offline, mon
         watch = daemon._watches[tid]
         assert watch.operation == operation and watch.future.running()
         write_done(tid)
-        wait_until(lambda: watch.deferred_done)
+        wait_until(lambda: watch.done_seen_sig is not None and watch.future is not None and not watch.future.done())
         assert db.get_subagent_task(tid)["status"] == "running" and db.get_pool_entry("c1")["task_id"] == tid
         hold.unlink()
         if stop:
@@ -1643,7 +1637,7 @@ def test_done_and_completed_write_same_tick_stop_before_release(offline, operati
     assert watch.done_seen_sig is not None and watch.operation == operation
     watch.done_seen_at -= 0.4
     daemon.tick()
-    assert watch.operation == "stop-conv" and not watch.deferred_done
+    assert watch.operation == "stop-conv" and watch.stopping == ("done", 0, "")
     assert db.get_subagent_task(tid)["status"] == "running"
     assert db.get_pool_entry("c1")["task_id"] == tid
     watch.future.set_result((*daemon._execute(tid, watch.operation, ""), 0))
@@ -1680,11 +1674,11 @@ def test_deferred_done_rechecks_disk_after_inflight_write(offline):
     assert watch.future.set_running_or_notify_cancel()
     write_done(tid)
     daemon._watch(task)
-    assert watch.deferred_done
+    assert watch.done_seen_sig is not None and watch.future is not None and not watch.future.done()
     Path(task["result_path"]).unlink()
     watch.future.set_result((0, {"continued": True}, 0))
     daemon._watch(task)
-    assert not watch.deferred_done and not watch.stopping
+    assert watch.done_seen_sig is None and not watch.stopping
     wait_task(tid, status="running", continue_count=1)
     assert db.get_pool_entry("c1")["task_id"] == tid
 
@@ -1701,7 +1695,7 @@ def test_retention_with_dispatch_disabled(offline, monkeypatch):
         wait_until(lambda: db.get_subagent_task(old) is None)
         wait_task(pending, status="pending")
         assert not db.read_daemon_state()["allow_dispatch"]
-    (entry,) = db.list_pool_entries()
+    (entry,) = list_pool_entries()
     assert entry["status"] == "idle" and entry["task_id"] is None
     assert not [e for e in offline.calls() if e["cmd"] != "check"]
 
@@ -2027,7 +2021,7 @@ def test_continue_rechecks_queued_nudge_before_send(offline, late_change):
     elif late_change == "done":
         write_done(tid)
     else:
-        Path(task["result_path"]).write_bytes(b"x" * (driver.MAX_RESULT_BYTES + 1))
+        Path(task["result_path"]).write_bytes(b"x" * (db.MAX_RESULT_BYTES + 1))
     daemon = SubagentDaemon()
     code, reply = daemon._execute(tid, "continue-conv", "")
     assert code == 0 and reply["skipped"] and not offline.calls("continue-conv")
@@ -2350,13 +2344,13 @@ def test_oversized_result_fails_fast(offline):
     tid = "sub_1_12345678"
     _, _, result = driver.prepare_task_dir(offline.repo, tid, "hello")
     # > 2 MiB fails fast before reading full file into memory.
-    result.write_bytes(b"a" * (driver.MAX_RESULT_BYTES + 16))
-    done, detail, signature = driver.check_result_done(offline.repo, tid)
+    result.write_bytes(b"a" * (db.MAX_RESULT_BYTES + 16))
+    done, detail, signature = db.check_result_done(offline.repo, tid)
     assert not done and detail == "result.md exceeds the safe read limit" and signature is None
 
     # Daemon stops the conversation and fails fast instead of looping continue-conv.
     rtid = offline.seed_running()
-    Path(db.get_subagent_task(rtid)["result_path"]).write_bytes(b"b" * (driver.MAX_RESULT_BYTES + 1))
+    Path(db.get_subagent_task(rtid)["result_path"]).write_bytes(b"b" * (db.MAX_RESULT_BYTES + 1))
     offline.plan(status="idle")
     with offline.run(continue_check_sec=0.01):
         wait_task(rtid, status="failed", exit_code=15)
@@ -2539,7 +2533,7 @@ def test_done_after_approval_audit_error_stops_conversation_before_release(offli
             wait_until(lambda: [c for c in offline.calls("conv-status") if c["tool"]])
             watch = daemon._watches[atid]
             write_done(atid)
-            wait_until(lambda: watch.deferred_done)
+            wait_until(lambda: watch.done_seen_sig is not None and watch.future is not None and not watch.future.done())
             hold.unlink()
             wait_task(atid, status="done", exit_code=0)
     assert len(offline.calls("stop-conv")) == 1
@@ -2550,11 +2544,11 @@ def test_ax_thread_survives_cancellation_during_lock_failure(offline, monkeypatc
     watch = _Watch(0, 0)
     daemon._submit({"id": "sub_1_11111111"}, watch, "conv-status")
 
-    def fail_and_cancel(path, **kwargs):
+    def fail_and_cancel(path):
         if not watch.future.cancelled():
             watch.future.cancel()
             raise OSError("transient lock error")
-        return _open_lock(path, **kwargs)
+        return _open_lock(path)
 
     monkeypatch.setattr(daemon_mod, "_open_lock", fail_and_cancel)
     daemon._thread.start()
@@ -2629,7 +2623,7 @@ def test_stop_conv_failure_marks_pool_unhealthy_and_logs_stop_failed(offline, sc
             wait_until(lambda: offline.calls("continue-conv"))
             watch = daemon._watches[tid]
             write_done(tid)
-            wait_until(lambda: watch.deferred_done)
+            wait_until(lambda: watch.done_seen_sig is not None and watch.future is not None and not watch.future.done())
             hold.unlink()
             wait_task(tid, status="done", exit_code=0)
     else:
@@ -2763,7 +2757,7 @@ def test_check_result_done_reads_pinned_dir_fd_and_rejects_links_and_fifos(offli
     # Must not reopen via db.safe_read_task_result.
     with monkeypatch.context() as m:
         m.setattr(db, "safe_read_task_result", lambda *a, **kw: pytest.fail("must read via pinned dir_fd"))
-        done, detail, signature = driver.check_result_done(offline.repo, tid)
+        done, detail, signature = db.check_result_done(offline.repo, tid)
     assert (
         done
         and detail == "DONE"
@@ -2774,7 +2768,7 @@ def test_check_result_done_reads_pinned_dir_fd_and_rejects_links_and_fifos(offli
     alias = offline.root / "hardlink.md"
     alias.hardlink_to(result)
     try:
-        done, detail, signature = driver.check_result_done(offline.repo, tid)
+        done, detail, signature = db.check_result_done(offline.repo, tid)
         assert not done and "linked" in detail and signature is None
     finally:
         alias.unlink()
@@ -2782,15 +2776,15 @@ def test_check_result_done_reads_pinned_dir_fd_and_rejects_links_and_fifos(offli
     # FIFO result.md is rejected without blocking.
     result.unlink()
     os.mkfifo(result)
-    done, detail, signature = driver.check_result_done(offline.repo, tid)
+    done, detail, signature = db.check_result_done(offline.repo, tid)
     assert not done and "non-regular" in detail and signature is None
     result.unlink()
 
     # Oversized result.md fails fast via fstat without calling os.read.
-    result.write_bytes(b"z" * (driver.MAX_RESULT_BYTES + 8))
+    result.write_bytes(b"z" * (db.MAX_RESULT_BYTES + 8))
     with monkeypatch.context() as m:
-        m.setattr(driver.os, "read", lambda *a, **kw: pytest.fail("should fail fast via fstat"))
-        done, detail, signature = driver.check_result_done(offline.repo, tid)
+        m.setattr(db.os, "read", lambda *a, **kw: pytest.fail("should fail fast via fstat"))
+        done, detail, signature = db.check_result_done(offline.repo, tid)
     assert not done and detail == "result.md exceeds the safe read limit" and signature is None
     assert task_dir.is_dir()
 
@@ -2870,7 +2864,6 @@ def test_startup_logging(supervisor, caplog):
 
 
 def test_fresh_dispatch_ignores_obsolete_mode_switch(offline, monkeypatch):
-    monkeypatch.setenv("SUBAGENT_ALLOW_FRESH_CONVERSATION", "0")
     monkeypatch.setenv("SUBAGENT_ALLOW_UNRESTRICTED_ROOTS", "1")
     monkeypatch.setenv("SUBAGENT_MAX_CONCURRENT_TASKS", "6")
     assert SubagentDaemonConfig.from_env().max_concurrent_tasks == 6
@@ -2883,7 +2876,7 @@ def test_fresh_dispatch_ignores_obsolete_mode_switch(offline, monkeypatch):
     assert opening.startswith("Task: Check auth\nProject working directory: ")
     assert "忽略本对话此前所有历史消息" not in opening
 
-    assert db.list_pool_entries() == []
+    assert list_pool_entries() == []
     seen = {}
 
     def fake_dispatch(mount_dir, prompt_file, **kwargs):
@@ -2895,8 +2888,9 @@ def test_fresh_dispatch_ignores_obsolete_mode_switch(offline, monkeypatch):
     monkeypatch.setattr(ax_client, "dispatch_prompt", fake_dispatch)
     daemon = SubagentDaemon()
     daemon._heartbeat()
-    assert db.read_subagent_state()["allow_fresh_conversation"] is True
-    assert db.read_subagent_state()["allow_unrestricted_roots"] is True
+    state = db.read_daemon_state()
+    assert "allow_fresh_conversation" not in state
+    assert state["allow_unrestricted_roots"] is True
 
     tid = db.enqueue_subagent_task(
         "Goal: Inspect fresh conversation title\nDo work",
@@ -2950,7 +2944,7 @@ def test_done_followup_retries_only_after_busy_grace_and_new_task_is_fresh(offli
     attempts = offline.calls("continue-conv")
     assert len(attempts) == 2 and all(call["conv"] == conv for call in attempts)
     assert attempts[0]["fence"] < attempts[1]["fence"] == final["ax_invoked_at"]
-    assert all(entry["status"] == "idle" and entry["task_id"] is None for entry in db.list_pool_entries())
+    assert all(entry["status"] == "idle" and entry["task_id"] is None for entry in list_pool_entries())
 
 
 def test_followup_retry_budget_preserves_helper_state_and_stops_at_18(offline):
@@ -2962,9 +2956,7 @@ def test_followup_retry_budget_preserves_helper_state_and_stops_at_18(offline):
     for attempt in range(9):
         code, reply = daemon._send(task, initial=True)
         assert code == reply["code"] == 18 and reply["not_sent"] and reply["ok"] is False
-        assert (
-            reply["in_progress"] and not reply["needs_attention"] and reply["has_stop_button"] and reply["sidebar_busy"]
-        )
+        assert reply["in_progress"] and not reply["needs_attention"]
         task = db.get_subagent_task(tid)
         assert not task["ax_invoked_at"] and task["redispatch_count"] == attempt
         assert daemon._dispatch_result(task, watch, code, reply, now=attempt * 2.5) is None
@@ -2973,7 +2965,7 @@ def test_followup_retry_budget_preserves_helper_state_and_stops_at_18(offline):
             assert task["status"] == "dispatching" and not task["ax_invoked_at"]
             assert watch.next_poll == (attempt + 1) * 2.5
     assert task["status"] == "failed" and task["exit_code"] == 18 and task["redispatch_count"] == 8
-    assert not db.list_pool_entries() and len(offline.calls("continue-conv")) == 9
+    assert not list_pool_entries() and len(offline.calls("continue-conv")) == 9
 
 
 def test_cancel_during_followup_backoff_does_not_stop_prior_turn(offline):
@@ -3092,7 +3084,7 @@ def test_eight_way_scheduling_and_ninth_waits_for_capacity(offline):
         assert len({task["conv_id"] for task in active}) == len(daemon._watches) == 8
         assert len(offline.calls("dispatch")) == 8
         assert daemon._fast_poll_interval() == pytest.approx(0.015 * 2.05)
-        wait_until(lambda: db.read_subagent_state()["active_tasks"] == 8)
+        wait_until(lambda: db.read_daemon_state()["active_tasks"] == 8)
         write_done(ids[0])
         wait_task(ids[0], status="done")
         wait_task(ids[8], status="running")
@@ -3102,7 +3094,7 @@ def test_eight_way_scheduling_and_ninth_waits_for_capacity(offline):
         for tid in ids[1:]:
             wait_task(tid, status="done")
     assert len({call["conv"] for call in offline.calls("dispatch")}) == 9
-    assert all(entry["status"] == "idle" for entry in db.list_pool_entries())
+    assert all(entry["status"] == "idle" for entry in list_pool_entries())
 
 
 @pytest.mark.parametrize("overdue", [False, True])
@@ -3139,7 +3131,7 @@ def test_changed_done_signature_restarts_nonblocking_stability_window(offline, m
     daemon = SubagentDaemon()
     now = [10.0]
     monkeypatch.setattr(daemon_mod.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(driver.time, "sleep", lambda *_: pytest.fail("blocking result check"))
+    monkeypatch.setattr(db.time, "sleep", lambda *_: pytest.fail("blocking result check"))
     write_done(tid)
     daemon._watch(task)
     watch = daemon._watches[tid]
@@ -3162,7 +3154,7 @@ def test_changed_done_signature_restarts_nonblocking_stability_window(offline, m
 def test_tail_only_and_unchanged_result_short_circuit(offline, monkeypatch):
     tid = offline.seed_running()
     result = Path(db.get_subagent_task(tid)["result_path"])
-    result.write_bytes(b"x" * (driver.MAX_RESULT_BYTES - 6) + b"\nDONE\n")
+    result.write_bytes(b"x" * (db.MAX_RESULT_BYTES - 6) + b"\nDONE\n")
     reads = []
     read = os.read
 
@@ -3172,11 +3164,11 @@ def test_tail_only_and_unchanged_result_short_circuit(offline, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "read", bounded)
-        first = driver.check_result_done(offline.repo, tid)
-        assert first[0] and driver.check_result_done(offline.repo, tid, previous=first) == first
-    assert reads == [(driver.MAX_RESULT_BYTES - 4096, 4096)]
+        first = db.check_result_done(offline.repo, tid)
+        assert first[0] and db.check_result_done(offline.repo, tid, previous=first) == first
+    assert reads == [(db.MAX_RESULT_BYTES - 4096, 4096)]
     result.write_bytes(b"prefixDONE" + b" " * 4092)
-    assert not driver.check_result_done(offline.repo, tid, previous=first)[0]
+    assert not db.check_result_done(offline.repo, tid, previous=first)[0]
 
 
 def test_unlinked_pinned_result_and_owner_check(offline, monkeypatch):
@@ -3194,12 +3186,12 @@ def test_unlinked_pinned_result_and_owner_check(offline, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", replace_after_open)
-        assert driver.check_result_done(offline.repo, tid)[0]
-    assert not driver.check_result_done(offline.repo, tid)[0]
+        assert db.check_result_done(offline.repo, tid)[0]
+    assert not db.check_result_done(offline.repo, tid)[0]
     write_done(tid)
     uid = os.geteuid()
     monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
-    assert not driver.check_result_done(offline.repo, tid)[0]
+    assert not db.check_result_done(offline.repo, tid)[0]
 
 
 def test_opening_title_skips_fenced_code_and_mount_boundaries(offline):
@@ -3551,7 +3543,7 @@ def test_driver_rejects_unicode_digit_task_ids(offline):
     bad = "sub_\u0661\u0662_deadbeef"
     with pytest.raises(ValueError, match="Invalid subagent task_id"):
         driver.prepare_task_dir(offline.repo, bad, "work")
-    done, detail, sig = driver.check_result_done(offline.repo, bad)
+    done, detail, sig = db.check_result_done(offline.repo, bad)
     assert not done and "Invalid subagent task_id" in detail and sig is None
 
 
@@ -3763,7 +3755,7 @@ def test_selected_approve_unexpected_click_with_next_card_emits_single_audit(off
 def test_continue_rechecks_cancel_before_ax(offline, monkeypatch, interrupt):
     tid = offline.seed_running()
     daemon = SubagentDaemon()
-    orig_check = driver.check_result_done
+    orig_check = db.check_result_done
 
     def interrupt_before_send(*args, **kwargs):
         res = orig_check(*args, **kwargs)
@@ -3775,7 +3767,7 @@ def test_continue_rechecks_cancel_before_ax(offline, monkeypatch, interrupt):
             db.complete_subagent_task(tid, "done", exit_code=0)
         return res
 
-    monkeypatch.setattr(driver, "check_result_done", interrupt_before_send)
+    monkeypatch.setattr(db, "check_result_done", interrupt_before_send)
     monkeypatch.setattr(ax_client, "continue_conversation", lambda *a, **kw: pytest.fail("must not send continue"))
     code, reply = daemon._execute(tid, "continue-conv", "")
     assert code == 130 and reply == {"error": "Continue cancelled", "skipped": True}
@@ -3925,12 +3917,12 @@ def test_check_result_done_stable_and_normalize_ax_landmarks(tmp_path, monkeypat
         result_path.write_text("first\nmore content\nDONE\n", encoding="utf-8")
 
     monkeypatch.setattr(db.time, "sleep", mutate_during_sleep)
-    ok, msg, _ = driver.check_result_done_stable(tmp_path, tid, settle_seconds=0.01)
+    ok, msg, _ = db.check_result_done_stable(tmp_path, tid, settle_seconds=0.01)
     assert ok is False and "changing" in msg
 
     # Unchanged file across settle window succeeds.
     monkeypatch.setattr(db.time, "sleep", lambda _sec: None)
-    ok2, msg2, sig2 = driver.check_result_done_stable(tmp_path, tid, settle_seconds=0.01)
+    ok2, msg2, sig2 = db.check_result_done_stable(tmp_path, tid, settle_seconds=0.01)
     assert ok2 is True and msg2 == "DONE" and sig2 is not None
 
     # _normalize_ax_check retains valid landmarks and filters invalid entries.

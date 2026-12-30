@@ -28,6 +28,7 @@ from xml.parsers.expat import ExpatError
 
 from .mcp_common import (
     dumps_utf8,
+    expand_darwin_system_alias,
     fold_path,
     has_control_chars,
     paths_overlap,
@@ -174,29 +175,11 @@ def _check_dir_stat(info: os.stat_result, euid: int, path_desc: str, *, is_paren
         raise PermissionError(f"Insecure ancestor directory permissions: {path_desc}")
 
 
-def _expand_darwin_system_alias(root_fd: int, parts: tuple[str, ...]) -> tuple[str, ...]:
-    if sys.platform != "darwin" or not parts or parts[0] not in ("var", "tmp", "etc"):
-        return parts
-    alias = parts[0]
-    try:
-        info = os.lstat(alias, dir_fd=root_fd)
-        if (
-            stat.S_ISLNK(info.st_mode)
-            and info.st_uid == 0
-            and not (info.st_mode & 0o022)
-            and os.readlink(alias, dir_fd=root_fd) == f"private/{alias}"
-        ):
-            return ("private", *parts)
-    except OSError:
-        pass
-    return parts
-
-
 def _open_private_parent(parent: Path, euid: int, *, create: bool = False) -> int:
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open("/", dir_flags)
     try:
-        parts = _expand_darwin_system_alias(fd, parent.parts[1:])
+        parts = expand_darwin_system_alias(fd, parent.parts[1:])
         _check_dir_stat(os.fstat(fd), euid, "/", is_parent=not parts)
         current = Path("/")
         for index, part in enumerate(parts):
@@ -235,8 +218,6 @@ def _private_file(path: Path, *, create: bool = False):
     if ".." in raw.parts or raw.name in ("", ".", ".."):
         raise PermissionError(f"Refusing invalid private file path: {path}")
     full = raw if raw.is_absolute() else Path(os.getcwd()) / raw
-    if ".." in full.parts or full.name in ("", ".", ".."):
-        raise PermissionError(f"Refusing invalid private file path: {path}")
     euid = os.geteuid()
     parent_fd = _open_private_parent(full.parent, euid, create=create)
     try:
@@ -423,8 +404,6 @@ def translate_guest_payload(payload: Any, mounts: MountTable) -> Any:
             ]
         elif key in _PATH_LIST_KEYS and isinstance(value, list):
             result[key] = [translate(v) if isinstance(v, str) else translate_guest_payload(v, mounts) for v in value]
-        elif key == "pool_by_mount" and isinstance(value, dict):
-            result[key] = {translate(k): translate_guest_payload(v, mounts) for k, v in value.items()}
         else:
             result[key] = translate_guest_payload(value, mounts)
     return result
@@ -925,7 +904,6 @@ def vm_plist_path(env_map: Mapping[str, str] | None = None) -> Path:
 def vm_doctor(
     config_path: str | Path | None = None,
     *,
-    read_only: bool = True,
     env_map: Mapping[str, str] | None = None,
     resolve_ip=None,
     run_cli=None,
@@ -984,10 +962,7 @@ def vm_doctor(
         hints.append("Check that Tart is installed and the VM is running.")
         return report
 
-    args = ["doctor", "--role", "all"]
-    if read_only:
-        args.append("--read-only")
-    args.append("--json")
+    args = ["doctor", "--role", "all", "--read-only", "--json"]
     try:
         result = (run_cli or run_remote_cli)(config, args, vm_ip=ip)
         ssh_ok = result.returncode == 0

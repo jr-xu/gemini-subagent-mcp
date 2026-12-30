@@ -290,11 +290,9 @@ def _render_service(role, existing, *, include_ambient_env: bool = True):
     else:
         keys = (*settings, "GEMINI_BUS_ALLOWED_ROOTS", "GEMINI_BUS_ALLOW_HOST_COMMANDS", "GEMINI_BUS_MAX_WORKERS")
         data["ProgramArguments"] = [str(_bin("worker"))]
-        data["WorkingDirectory"] = str(Path.home() if PACKAGE.parent.name == "site-packages" else PROJECT)
     settings.update({k: environ[k] for k in keys if k not in ("PATH", "GEMINI_BUS_DIR") and k in environ})
     settings.update(existing.get("EnvironmentVariables", {}))
     if role == "subagent":
-        settings.pop("GEMINI_SUBAGENT_DAEMON_BIN", None)
         settings["GEMINI_SUBAGENT_INSTALL_DIR"] = str(install_dir)
         settings["GEMINI_SUBAGENT_HELPER_BIN"] = str(helper_bin)
     base = Path(settings["SUBAGENT_STATE_DIR" if role == "subagent" else "GEMINI_BUS_DIR"])
@@ -364,20 +362,8 @@ def _validate_install_dir(install_dir: Path) -> Path | None:
         raise ValueError(f"Unsafe install marker: {marker}")
     if marker.is_file():
         return None
-    # Older direct installs may have native build artifacts but no marker.
-    artifacts = {
-        ax_client.HELPER_BINARY_NAME,
-        f"{ax_client.HELPER_BINARY_NAME}.sha256",
-        f".{ax_client.HELPER_BINARY_NAME}.build.lock",
-        LAUNCHER.name,
-        f"{LAUNCHER.name}.sha256",
-        f"{LAUNCHER.name}.identity",
-    }
-    if install_dir.exists():
-        for path in install_dir.iterdir():
-            known = path.is_dir() if path.name == "GeminiSubagent.app" else path.name in artifacts and path.is_file()
-            if path.is_symlink() or not known:
-                raise ValueError(f"Use an empty or previously managed directory: {install_dir}")
+    if install_dir.exists() and any(install_dir.iterdir()):
+        raise ValueError(f"Use an empty or previously managed directory: {install_dir}")
     return marker
 
 
@@ -731,15 +717,10 @@ def _setup(args):
                 if agent == "codex"
                 else json.dumps(data, indent=2, ensure_ascii=False) + "\n"
             )
-        plans.append((agent, path, text.encode() if changed else None, skill, update_link, "gemini-app" in servers))
+        plans.append((agent, path, text.encode() if changed else None, skill, update_link))
 
     skill_data = _skill()
-    for agent, path, data, skill, update_link, legacy in plans:
-        if legacy:
-            print(
-                f"Warning: legacy gemini-app MCP in {path}. Disable it to prevent competing AX UI actions.",
-                file=sys.stderr,
-            )
+    for agent, path, data, skill, update_link in plans:
         print(f"{'[dry-run] ' if args.dry_run else ''}{agent}: {path} -> {skill}/SKILL.md")
         if args.dry_run:
             continue
@@ -860,12 +841,8 @@ def _gemini_version() -> str | None:
 
 
 def _ax_check_error(check) -> str | None:
-    raw = check.get("code")
-    if raw is not None and type(raw) is not int and not isinstance(raw, str):
-        return "invalid_ax_check_code"
-    try:
-        code = 0 if raw is None else int(raw)
-    except (TypeError, ValueError):
+    code = ax_client.parse_ax_check_code(check.get("code"))
+    if code is None:
         return "invalid_ax_check_code"
     if code or check.get("ok") is not True:
         return str(check.get("error") or f"ax_check_failed (code {code})")
@@ -891,10 +868,10 @@ def _gemini(info, daemon, daemon_alive, enabled, *, helper_override: str = ""):
     folders = check.get("connected_folders")
     active_alias = check.get("active_user_alias")
     result = {
-        "installed": check.get("gemini_installed", check.get("installed", APP.is_dir())),
-        "version": check.get("gemini_version", check.get("version", _gemini_version())),
-        "running": check.get("gemini_running", check.get("running")),
-        "ax_trusted": check.get("trusted", check.get("ax_trusted")),
+        "installed": check.get("gemini_installed", APP.is_dir()),
+        "version": _gemini_version(),
+        "running": check.get("gemini_running"),
+        "ax_trusted": check.get("trusted"),
         "active_user_alias": active_alias,
         "backup_warning_suppressed": _read_backup_warning_suppressed(active_alias),
         "screen_locked": check.get("screen_locked"),
@@ -918,7 +895,7 @@ def _gemini(info, daemon, daemon_alive, enabled, *, helper_override: str = ""):
 
 
 def _intersection(folders, state, quarantined, *, allow_unrestricted_roots=False):
-    roots = sorted(set(policy.parse_allowed_roots(state.get("allowed_roots"))))
+    roots = sorted(set(policy.parse_allowed_roots_checked(state.get("allowed_roots"))[0]))
     effective = []
     for target in sorted(set(roots + folders)):
         decision = policy.evaluate_dual_allowlist(
@@ -1068,7 +1045,7 @@ def _doctor(args):
         state_dir_mode=mode,
         helper_bin=str(helper["helper_bin"]),
         helper_exists=helper["exists"],
-        helper_executable=bool(helper.get("executable", helper["exists"] and os.access(helper["helper_bin"], os.X_OK))),
+        helper_executable=helper["executable"],
         helper_arch_ok=helper["arch_ok"],
         helper_quarantined=helper["quarantined"],
         helper_stale=helper["stale"],
@@ -1118,7 +1095,6 @@ def _doctor(args):
     intersection = _intersection(
         app["connected_folders"], worker, quarantine, allow_unrestricted_roots=unrestricted
     )
-    n["allow_fresh_conversation"] = True
     n["allow_unrestricted_roots"] = unrestricted
     host_allow = worker.get("allow_host_commands", True) is True
     security = {
@@ -1236,7 +1212,7 @@ def _doctor_checks(report, usable, install_dir, host_allow):
 
 
 def _vm_doctor(args):
-    return _doctor_result(args, vm_bridge.vm_doctor(args.config, read_only=args.read_only))
+    return _doctor_result(args, vm_bridge.vm_doctor(args.config))
 
 
 def _doctor_result(args, report):
@@ -1343,9 +1319,8 @@ def _status_snapshot(role, args):
             query += "WHERE (? IS NULL OR cwd = ?) ORDER BY created_at DESC, rowid DESC LIMIT ?"
             snapshot["tasks"] = [dict(row) for row in conn.execute(query, (cwd, cwd, limit))]
     if north:
-        reconcile = getattr(args, "reconcile", False)
         snapshot["tasks"] = [
-            _attach_result_progress(_maybe_reconcile_status_row(row) if reconcile else row)
+            _attach_result_progress(_maybe_reconcile_status_row(row) if args.reconcile else row)
             for row in snapshot["tasks"]
         ]
     return snapshot
@@ -1381,9 +1356,8 @@ def _logs(args):
             if not task:
                 raise ValueError("Unknown subagent task")
             print(task["status"], task["error"] or "")
-            source = getattr(args, "source", "result")
             try:
-                if source == "log":
+                if args.source == "log":
                     data, truncated = sub_db.safe_read_regular_file(sub_db.get_task_log_path(args.task_id))
                 else:
                     data, truncated = sub_db.safe_read_task_result(Path(task["cwd"]), args.task_id)
@@ -1391,7 +1365,7 @@ def _logs(args):
                 if truncated:
                     print("[truncated]")
             except FileNotFoundError:
-                print("No log yet" if source == "log" else "No result yet")
+                print("No log yet" if args.source == "log" else "No result yet")
             return
         paths = [host_db.derive_log_path(args.task_id)]
     else:
@@ -1459,12 +1433,12 @@ def _vm_operation(args):
             argv.extend(["--cwd", cwd])
         if args.json:
             argv.append("--json")
-        if getattr(args, "reconcile", False):
+        if args.reconcile:
             argv.append("--reconcile")
         for task_id in _validated_task_ids(args.role, args.task_ids):
             argv.extend(["--task-id", task_id])
     elif args.command == "logs":
-        if getattr(args, "source", "result") != "result":
+        if args.source != "result":
             argv.extend(["--source", args.source])
         if args.task_id is not None:
             argv.extend(["--", args.task_id])
@@ -1782,16 +1756,13 @@ def _positive(value):
     return n
 
 
-def _build_parser(entrypoints):
+def _build_parser():
     parser = argparse.ArgumentParser(prog=NAME)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in entrypoints:
-        commands.add_parser(name, help=f"Run {name}")
     mcp = commands.add_parser("subagent-mcp", help="Run subagent-mcp")
     doctor = commands.add_parser("doctor", help="Inspect both planes and check dispatch readiness")
     doctor.add_argument("--read-only", action="store_true", help="Do not initialize or migrate databases")
     vm_doctor = commands.add_parser("vm-doctor", help="Check VM mounts, SSH and guest readiness")
-    vm_doctor.add_argument("--read-only", action="store_true", default=True, help="Run read-only checks (default)")
     for command in (doctor, vm_doctor):
         command.add_argument("--strict", action="store_true", help="Fail on readiness issues")
     vm_install = commands.add_parser("install-vm-service", help="Install the Tart VM LaunchAgent")
@@ -1879,12 +1850,7 @@ def _build_parser(entrypoints):
 
 
 def main(argv=None):
-    entrypoints = {
-        "host-mcp": "host.mcp_server",
-        "daemon": "subagent.daemon",
-        "worker": "host.worker",
-    }
-    parser = _build_parser(entrypoints)
+    parser = _build_parser()
     if argv is None:
         argv = sys.argv[1:]
     args = parser.parse_args(argv)
@@ -1895,10 +1861,6 @@ def main(argv=None):
             ["--vm-config", args.vm_config] if args.vm_config is not None else []
         )
         return mcp_server.main(forwarded) or 0
-    if args.command in entrypoints:
-        from importlib import import_module
-
-        return import_module("." + entrypoints[args.command], __package__).main() or 0
     try:
         handler = {
             "doctor": _doctor,

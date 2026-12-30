@@ -11,9 +11,8 @@ import secrets
 import sqlite3
 import stat
 import sys
-import tempfile
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -30,17 +29,18 @@ from gemini_subagent.mcp_common import (
     _directory_fd,
     _tighten_private_dir,
     connect_sqlite_readonly,
-    copy_sqlite_files,
     enable_sqlite_wal,
     ensure_private_dir,
     ensure_private_file,
     ensure_sqlite_files_private,
     extract_quarantine_keys,
     has_control_chars,
+    open_sqlite_snapshot_readonly,
     parse_iso_utc,
     paths_overlap,
     read_private_json,
     same_workspace,
+    unlink_private_files_in_dir,
     utc_now_iso,
     validate_request_id,
     validate_utf8_text,
@@ -53,7 +53,7 @@ CURRENT_SCHEMA_VERSION = 3
 SUBAGENT_TASK_ID_RE = re.compile(r"^sub_[0-9]+_[0-9a-f]{8}$")
 TERMINAL_STATUSES = ("done", "failed", "cancelled", "timed_out", "interrupted")
 VALID_STATUSES = ("pending", "dispatching", "running", *TERMINAL_STATUSES)
-EMPTY_POOL = {"idle": 0, "available": 0, "reserved": 0, "busy": 0, "unhealthy": 0}
+EMPTY_POOL = {"idle": 0, "busy": 0, "unhealthy": 0}
 MAX_PROMPT_BYTES = 256 * 1024
 MAX_TASK_LOG_BYTES = 1024 * 1024
 MAX_RESULT_BYTES = 2 * 1024 * 1024
@@ -194,7 +194,7 @@ def append_task_log(
         fcntl.flock(fd, fcntl.LOCK_EX)
         cleanup.callback(fcntl.flock, fd, fcntl.LOCK_UN)
         info = os.fstat(fd)
-        _check_regular(info, path, require_owner=True)
+        _check_regular(info, path)
         if stat.S_IMODE(info.st_mode) != 0o600:
             os.fchmod(fd, 0o600)
         remaining = MAX_TASK_LOG_BYTES - info.st_size
@@ -226,6 +226,50 @@ def safe_read_task_result(project_dir: Path, task_id: str, *, max_bytes: int = M
     return safe_read_regular_file(path, max_bytes=max_bytes)
 
 
+def _open_and_probe_task_result(
+    project_dir: Path,
+    task_id: str,
+    *,
+    read_tail: bool,
+    max_bytes: int = MAX_RESULT_BYTES,
+    allow_unlinked: bool = False,
+    previous_sig: ResultSignature | None = None,
+) -> tuple[int, bool, ResultSignature, bool | None, bool]:
+    """Pinned-fd fstat and optional 4 KiB tail DONE check on result.md.
+
+    Returns (size_bytes, capped, signature, has_done_or_none, changed_during_read).
+    """
+    if not isinstance(task_id, str) or not SUBAGENT_TASK_ID_RE.fullmatch(task_id):
+        raise ValueError("Invalid subagent task_id")
+    project = Path(project_dir)
+    task_rel = Path(".gemini-task") / task_id
+    with _directory_fd(project) as project_fd, _directory_fd(task_rel, dir_fd=project_fd) as directory:
+        fd = os.open("result.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if allow_unlinked:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 or info.st_uid != os.geteuid():
+                    raise OSError("Refusing linked, non-regular or foreign result.md")
+            else:
+                _check_regular(info, project / task_rel / "result.md")
+            size = info.st_size
+            capped = size > max_bytes
+            signature = (info.st_ino, size, info.st_mtime_ns)
+            if not read_tail or capped or (previous_sig is not None and signature == previous_sig):
+                return size, capped, signature, None, False
+            start = max(0, size - 4096)
+            os.lseek(fd, start, os.SEEK_SET)
+            data = os.read(fd, size - start)
+            if len(data) != size - start:
+                return size, False, signature, False, True
+        finally:
+            os.close(fd)
+    marker = _done_start(data.decode("utf-8-sig" if start == 0 else "utf-8", errors="replace"))
+    # A truncated first line might only end in DONE. Require a visible line boundary.
+    has_done = marker is not None and not (start and not marker)
+    return size, False, signature, has_done, False
+
+
 def inspect_task_result(
     project_dir: Path,
     task_id: str,
@@ -237,36 +281,14 @@ def inspect_task_result(
 
     Returns (size_bytes, capped, has_done_or_none).
     """
-    if not isinstance(task_id, str) or not SUBAGENT_TASK_ID_RE.fullmatch(task_id):
-        raise ValueError("Invalid subagent task_id")
-    project = Path(project_dir)
-    task_rel = Path(".gemini-task") / task_id
-    with _directory_fd(project) as project_fd, _directory_fd(task_rel, dir_fd=project_fd) as directory:
-        fd = os.open("result.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        try:
-            info = os.fstat(fd)
-            _check_regular(info, project / task_rel / "result.md")
-            capped = info.st_size > max_bytes
-            if not check_done:
-                return info.st_size, capped, None
-            if capped:
-                return info.st_size, True, False
-            start = max(0, info.st_size - 4096)
-            os.lseek(fd, start, os.SEEK_SET)
-            data = os.read(fd, info.st_size - start)
-            if len(data) != info.st_size - start:
-                return info.st_size, False, False
-        finally:
-            os.close(fd)
-    marker = _done_start(data.decode("utf-8-sig" if start == 0 else "utf-8", errors="replace"))
-    has_done = marker is not None and not (start and not marker)
-    return info.st_size, False, has_done
-
-
-def stat_task_result(project_dir: Path, task_id: str, *, max_bytes: int = MAX_RESULT_BYTES) -> tuple[int, bool]:
-    """O(1) safe fstat on result.md using pinned directory fds and O_NOFOLLOW."""
-    size, capped, _ = inspect_task_result(project_dir, task_id, check_done=False, max_bytes=max_bytes)
-    return size, capped
+    size, capped, _, has_done, _ = _open_and_probe_task_result(
+        project_dir, task_id, read_tail=check_done, max_bytes=max_bytes, allow_unlinked=False
+    )
+    if not check_done:
+        return size, capped, None
+    if capped:
+        return size, True, False
+    return size, False, bool(has_done)
 
 
 def _done_start(text: str) -> int | None:
@@ -277,36 +299,26 @@ def _done_start(text: str) -> int | None:
 
 def check_result_done(project_dir: Path, task_id: str, *, previous: ResultCheck | None = None) -> ResultCheck:
     """Inspect only a changed tail. Return the pinned file signature for cross-tick stability."""
-    if not isinstance(task_id, str) or not SUBAGENT_TASK_ID_RE.fullmatch(task_id):
-        return False, "Cannot read result.md: Invalid subagent task_id", None
-    project = Path(project_dir)
-    task_rel = Path(".gemini-task") / task_id
     try:
-        with _directory_fd(project) as project_fd, _directory_fd(task_rel, dir_fd=project_fd) as directory:
-            fd = os.open("result.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 or info.st_uid != os.geteuid():
-                    raise OSError("Refusing linked, non-regular or foreign result.md")
-                if info.st_size > MAX_RESULT_BYTES:
-                    return False, "result.md exceeds the safe read limit", None
-                signature = info.st_ino, info.st_size, info.st_mtime_ns
-                if previous and previous[2] == signature:
-                    return previous
-                start = max(0, info.st_size - 4096)
-                os.lseek(fd, start, os.SEEK_SET)
-                data = os.read(fd, info.st_size - start)
-                if len(data) != info.st_size - start:
-                    return False, "result.md is still changing", None
-            finally:
-                os.close(fd)
+        _, capped, signature, has_done, changing = _open_and_probe_task_result(
+            project_dir,
+            task_id,
+            read_tail=True,
+            max_bytes=MAX_RESULT_BYTES,
+            allow_unlinked=True,
+            previous_sig=previous[2] if previous else None,
+        )
     except FileNotFoundError:
         return False, "result.md not found", None
     except (OSError, ValueError) as exc:
         return False, f"Cannot read result.md: {exc}", None
-    marker = _done_start(data.decode("utf-8-sig" if start == 0 else "utf-8", errors="replace"))
-    # A truncated first line might only end in DONE. Require a visible line boundary.
-    if marker is None or (start and not marker):
+    if capped:
+        return False, "result.md exceeds the safe read limit", None
+    if previous and previous[2] == signature:
+        return previous
+    if changing:
+        return False, "result.md is still changing", None
+    if not has_done:
         return False, "result.md is incomplete", signature
     return True, "DONE", signature
 
@@ -345,11 +357,8 @@ def write_daemon_state(payload: dict, state_dir: StateDir = None) -> Path:
     return write_private_json(get_daemon_state_path(state_dir), payload)
 
 
-def read_subagent_state(state_dir: StateDir = None) -> dict | None:
+def read_daemon_state(state_dir: StateDir = None) -> dict | None:
     return read_private_json(get_daemon_state_path(state_dir))
-
-
-read_daemon_state = read_subagent_state
 
 
 _TABLES = {
@@ -489,7 +498,7 @@ def connect_db(state_dir: StateDir = None) -> sqlite3.Connection:
     with _DB_FILES_LOCK:
         if _regular_info(path) is None:
             ensure_private_file(path, create=True)
-    ensure_sqlite_files_private(path, lock=_DB_FILES_LOCK, sidecars=("-wal", "-shm", "-journal"))
+    ensure_sqlite_files_private(path, lock=_DB_FILES_LOCK)
     conn = sqlite3.connect(path, timeout=_BUSY_MS.get() / 1000, isolation_level=None)
     try:
         conn.row_factory = sqlite3.Row
@@ -499,7 +508,7 @@ def connect_db(state_dir: StateDir = None) -> sqlite3.Connection:
         _enable_wal(conn)
         if version < CURRENT_SCHEMA_VERSION:
             _install_schema(conn)
-        ensure_sqlite_files_private(path, lock=_DB_FILES_LOCK, sidecars=("-wal", "-shm", "-journal"))
+        ensure_sqlite_files_private(path, lock=_DB_FILES_LOCK)
         return conn
     except BaseException:
         conn.close()
@@ -516,7 +525,7 @@ def init_db(state_dir: StateDir = None) -> Path:
     with closing(connect_db(base)) as conn:
         if not _schema_ready(conn):
             _install_schema(conn)
-            ensure_sqlite_files_private(path, lock=_DB_FILES_LOCK, sidecars=("-wal", "-shm", "-journal"))
+            ensure_sqlite_files_private(path, lock=_DB_FILES_LOCK)
     return path
 
 
@@ -532,58 +541,6 @@ def connect_db_readonly(state_dir: StateDir = None) -> SnapshotConnection:
     return connect_sqlite_readonly(path, busy_timeout_ms=_BUSY_MS.get(), verify_dirs=(get_logs_dir(path.parent),))
 
 
-@contextmanager
-def _readonly_query_conn(state_dir: StateDir = None) -> Iterator[sqlite3.Connection]:
-    """Open a temporary read-only snapshot without touching live SQLite state or running migrations."""
-    path = get_db_path(state_dir)
-    for directory in (path.parent, get_logs_dir(path.parent)):
-        if directory.is_symlink():
-            raise OSError(f"Refusing symlinked directory: {directory}")
-    info = path.lstat()
-    _check_regular(info, path)
-    busy_ms = _BUSY_MS.get()
-    with tempfile.TemporaryDirectory(prefix="subagent-query-") as tmp:
-        snapshot = Path(tmp) / path.name
-        copy_sqlite_files(path, snapshot, busy_timeout_ms=busy_ms)
-        with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute(f"PRAGMA busy_timeout = {max(0, int(busy_ms))}")
-            conn.execute("PRAGMA query_only = ON")
-            yield conn
-
-
-def inspect_db_readonly(
-    state_dir: StateDir = None, *, connect_fn: Callable[[StateDir], SnapshotConnection] | None = None
-) -> dict:
-    """Inspect a snapshot for doctor, including uninitialized and pre-migration state."""
-    connect = connect_fn or connect_db_readonly
-    try:
-        with closing(connect(state_dir)) as conn:
-            pool, _ = summarize_pool_conn(conn)
-            return {
-                "db_path": get_db_path(state_dir),
-                "db_ok": True,
-                "db_error": None,
-                "schema_version": conn.execute("PRAGMA user_version").fetchone()[0],
-                "schema_ready": _schema_ready(conn) and str(conn.source_journal_mode).lower() == "wal",
-                "journal_mode": conn.source_journal_mode,
-                "pool": {key: pool[key] for key in EMPTY_POOL},
-            }
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        return {"db_ok": False, "schema_ready": False, "db_error": str(exc), "pool": EMPTY_POOL.copy()}
-
-
-def _protected_conv_ids_conn(conn: sqlite3.Connection) -> set[str]:
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(subagent_tasks)")}
-    ids = [name for name in ("conv_id", "target_conv_id") if name in columns]
-    if not ids or "status" not in columns:
-        return set()
-    rows = conn.execute(
-        f"SELECT {', '.join(ids)} FROM subagent_tasks WHERE status IN ('pending','dispatching','running')"
-    )
-    return {cid for row in rows for cid in row if cid is not None}
-
-
 def summarize_pool_conn(conn: sqlite3.Connection) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
     """Summarize leases on the same snapshot, including databases awaiting migration."""
     pool = {**EMPTY_POOL, "total": 0}
@@ -592,18 +549,13 @@ def summarize_pool_conn(conn: sqlite3.Connection) -> tuple[dict[str, int], dict[
     if "status" not in columns:
         return pool, by_mount
 
-    protected = _protected_conv_ids_conn(conn)
     mount = "mount_dir" if "mount_dir" in columns else "NULL"
-    cid = "conv_id" if "conv_id" in columns else "NULL"
-    for directory, status, conv in conn.execute(f"SELECT {mount}, status, {cid} FROM conv_pool"):
+    for directory, status in conn.execute(f"SELECT {mount}, status FROM conv_pool"):
         if status not in ("idle", "busy", "unhealthy"):
             continue
         pool["total"] += 1
         bucket = pool if directory is None else by_mount.setdefault(directory, EMPTY_POOL.copy())
         bucket[status] += 1
-        # Preserve the MCP counters. Only explicit followups may acquire idle leases.
-        if status == "idle" and conv not in protected:
-            bucket["available"] += 1
     for bucket in by_mount.values():
         for key, count in bucket.items():
             pool[key] += count
@@ -759,7 +711,6 @@ def enqueue_subagent_task(
     *,
     mode: str | None = None,
     conv_id: str | None = None,
-    target_conv_id: str | None = None,
     model: str | None = None,
     tool_approval_mode: str = "deny",
     host_commands: bool = True,
@@ -778,16 +729,13 @@ def enqueue_subagent_task(
     ):
         raise ValueError("prompt must be non-empty, NUL-free, and at most 256 KiB")
     cwd = _absolute(cwd, "cwd")
-    if target_conv_id is not None and conv_id is not None and target_conv_id != conv_id:
-        raise ValueError("Conflicting target conversation IDs")
-    target = target_conv_id if target_conv_id is not None else conv_id
-    for value, name in ((target, "conv_id"), (model, "model")):
+    for value, name in ((conv_id, "conv_id"), (model, "model")):
         if value is not None:
             _validate_text(value, name)
     request_id = validate_request_id(request_id, allow_blank_as_none=False)
     if mode is None:
-        mode = "followup" if target else "new"
-    if mode not in ("new", "followup") or (mode == "followup") != bool(target):
+        mode = "followup" if conv_id else "new"
+    if mode not in ("new", "followup") or (mode == "followup") != bool(conv_id):
         raise ValueError("Only followup tasks require a target conversation")
     if type(timeout_seconds) is not int or not 60 <= timeout_seconds <= 7200:
         raise ValueError("timeout_seconds must be an integer between 60 and 7200")
@@ -807,12 +755,11 @@ def enqueue_subagent_task(
             prompt,
             cwd,
             mode,
-            target,
+            conv_id,
             model,
             timeout_seconds,
             tool_approval_mode,
             host_commands,
-            None,  # Keep the v1/v2 fingerprint of requests without a queue deadline.
         ]
         fingerprint = hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
     with _transaction(state_dir) as conn:
@@ -820,12 +767,10 @@ def enqueue_subagent_task(
             row = conn.execute("SELECT * FROM subagent_tasks WHERE request_id=?", (request_id,)).fetchone()
             if row:
                 if row["request_fingerprint"] != fingerprint:
-                    conflict = RequestIdConflictError(
+                    raise RequestIdConflictError(
                         f"request_id {request_id!r} already used for a different payload (task {row['id']})",
                         existing_task=_task(row),
                     )
-                    conflict.existing_task_id = row["id"]  # Preserve the northbound exception API.
-                    raise conflict
                 return _task(row), True
         now = datetime.now(timezone.utc)
         stamp = now.isoformat(timespec="milliseconds")
@@ -846,7 +791,7 @@ def enqueue_subagent_task(
                 workspace_key,
                 int(workspace_key_conservative),
                 mount_dir,
-                target,
+                conv_id,
                 prompt,
                 model,
                 timeout_seconds,
@@ -875,7 +820,12 @@ def get_subagent_task(task_id: str, state_dir: StateDir = None, *, readonly: boo
             row = conn.execute("SELECT * FROM subagent_tasks WHERE id=?", (task_id,)).fetchone()
             return _task(row) if row else None
     try:
-        with _readonly_query_conn(state_dir) as conn:
+        with open_sqlite_snapshot_readonly(
+            get_db_path(state_dir),
+            busy_timeout_ms=_BUSY_MS.get(),
+            verify_subdirs=("logs",),
+            tmp_prefix="subagent-query-",
+        ) as conn:
             if not _has_tasks_table(conn):
                 return None
             row = conn.execute("SELECT * FROM subagent_tasks WHERE id=?", (task_id,)).fetchone()
@@ -924,7 +874,12 @@ def list_subagent_tasks(
         with closing(connect_db(state_dir)) as conn:
             return fetch(conn)
     try:
-        with _readonly_query_conn(state_dir) as conn:
+        with open_sqlite_snapshot_readonly(
+            get_db_path(state_dir),
+            busy_timeout_ms=_BUSY_MS.get(),
+            verify_subdirs=("logs",),
+            tmp_prefix="subagent-query-",
+        ) as conn:
             if not _has_tasks_table(conn):
                 return []
             return fetch(conn)
@@ -1328,35 +1283,12 @@ def request_cancel_subagent_task(task_id: str, state_dir: StateDir = None) -> di
         return {"task_id": task_id, "cancelled": False, "status": status, "message": message}
 
 
-def list_protected_conv_ids(state_dir: StateDir = None) -> set[str]:
-    """Return all conversation IDs currently owned or targeted by pending/active tasks."""
-    if _regular_info(get_db_path(state_dir)) is None:
-        return set()
-    with closing(connect_db(state_dir)) as conn:
-        return _protected_conv_ids_conn(conn)
-
-
 def get_pool_entry(conv_id: str, state_dir: StateDir = None) -> dict | None:
     if _regular_info(get_db_path(state_dir)) is None:
         return None
     with closing(connect_db(state_dir)) as conn:
         row = conn.execute("SELECT * FROM conv_pool WHERE conv_id=?", (conv_id,)).fetchone()
         return dict(row) if row else None
-
-
-def list_pool_entries(mount_dir: str | None = None, state_dir: StateDir = None) -> list[dict]:
-    mount_dir = _absolute(mount_dir, "mount_dir") if mount_dir is not None else None
-    darwin_filter = sys.platform == "darwin" and mount_dir is not None
-    params = () if mount_dir is None or darwin_filter else (mount_dir,)
-    where = "WHERE mount_dir=?" if params else ""
-    if _regular_info(get_db_path(state_dir)) is None:
-        return []
-    with closing(connect_db(state_dir)) as conn:
-        return [
-            dict(row)
-            for row in conn.execute(f"SELECT * FROM conv_pool {where} ORDER BY updated_at DESC, rowid DESC", params)
-            if not darwin_filter or same_workspace(row["mount_dir"], mount_dir)
-        ]
 
 
 def record_fresh_dispatch(task_id: str, conv_id: str, mount_dir: str, state_dir: StateDir = None) -> bool:
@@ -1466,11 +1398,11 @@ def mark_pool_entry_unhealthy(
 def reconcile_pool_leases(active_task_ids: Iterable[str], state_dir: StateDir = None) -> int:
     active = set(active_task_ids)
     with _transaction(state_dir) as conn:
-        busy = conn.execute("SELECT conv_id, status, task_id FROM conv_pool WHERE status IN ('busy', 'reserved')").fetchall()
+        busy = conn.execute("SELECT conv_id, task_id FROM conv_pool WHERE status='busy'").fetchall()
         now = utc_now_iso()
         return conn.executemany(
             "UPDATE conv_pool SET status='idle', task_id=NULL, updated_at=? WHERE conv_id=?",
-            [(now, row["conv_id"]) for row in busy if row["status"] == "reserved" or row["task_id"] not in active],
+            [(now, row["conv_id"]) for row in busy if row["task_id"] not in active],
         ).rowcount
 
 
@@ -1547,26 +1479,15 @@ def list_approval_audit(task_id: str | None = None, limit: int = 50, state_dir: 
 
 
 def _unlink_task_logs(task_ids: Iterable[str], state_dir: StateDir, *, dry_run: bool = False) -> int:
-    deleted = 0
     try:
-        logs_dir = get_logs_dir(state_dir)
-        with _directory_fd(logs_dir) as directory:
-            if os.fstat(directory).st_uid != os.geteuid():
-                return 0
-            for tid in task_ids:
-                if not isinstance(tid, str) or not SUBAGENT_TASK_ID_RE.fullmatch(tid):
-                    continue
-                name = f"{tid}.log"
-                try:
-                    _check_regular(os.lstat(name, dir_fd=directory), logs_dir / name)
-                    if not dry_run:
-                        os.unlink(name, dir_fd=directory)
-                    deleted += 1
-                except OSError:
-                    continue  # One unsafe log must not prevent cleanup of the others.
+        names = (
+            f"{tid}.log"
+            for tid in task_ids
+            if isinstance(tid, str) and SUBAGENT_TASK_ID_RE.fullmatch(tid)
+        )
+        return unlink_private_files_in_dir(get_logs_dir(state_dir), names, dry_run=dry_run, skip_unsafe=True)
     except OSError:
-        pass
-    return deleted
+        return 0
 
 
 def prune_subagent_tasks(

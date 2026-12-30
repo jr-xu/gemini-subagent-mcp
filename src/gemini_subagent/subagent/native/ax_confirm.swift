@@ -95,8 +95,7 @@ func classifyConfirmationButton(id: String, title: String, desc: String, value: 
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .lowercased()
     }
-    func vetoKind(_ raw: String) -> ButtonKind? {
-        let s = normalize(raw)
+    func vetoKind(_ s: String) -> ButtonKind? {
         if s.isEmpty { return nil }
         if s.contains("always allow") || s.contains("allow always") ||
            s.contains("all future") ||
@@ -127,33 +126,23 @@ func classifyConfirmationButton(id: String, title: String, desc: String, value: 
         }
         return nil
     }
-    func label(_ raw: String) -> ButtonKind {
-        let s = normalize(raw)
+    func label(_ s: String) -> ButtonKind {
         switch s {
         case "allow once", "允许一次": return .allowOnce
         case "allow", "允许": return .allow
-        case "allow for this chat", "allow in this chat",
-             "allow for this session", "allow in this session", "allow for session",
-             "allow for this conversation", "allow in this conversation",
-             "allow for this thread", "allow in this thread",
-             "在此对话中允许", "在本次会话中允许", "在此会话中允许",
-             "本对话允许", "本次对话允许", "此线程允许": return .allowForChat
-        case "always allow", "allow always", "始终允许", "总是允许", "一直允许", "全部允许", "一律允许": return .alwaysAllow
-        case "don't allow", "dont allow", "do not allow", "deny", "cancel", "不允许", "拒绝", "取消": return .deny
-        default:
-            if let veto = vetoKind(s) { return veto }
-            return .other
+        case "deny", "cancel", "拒绝", "取消": return .deny
+        default: return vetoKind(s) ?? .other
         }
     }
     let hasTabStop = id.hasPrefix("tab_stop_")
     let rawIdentifier = hasTabStop ? String(id.dropFirst("tab_stop_".count)) : id
-    let normalizedIdentifier = rawIdentifier.replacingOccurrences(of: #"[_-]+"#, with: " ", options: .regularExpression)
+    let normalizedIdentifier = normalize(rawIdentifier.replacingOccurrences(of: #"[_-]+"#, with: " ", options: .regularExpression))
     let idKind = label(normalizedIdentifier)
     let labels = [title, desc, value] + children.flatMap { [$0.title, $0.value, $0.desc] }
     let visible = labels.map(normalize).filter { !$0.isEmpty }.map(label)
     // Child help may contradict a visible label, but cannot supply one on its own.
     let childHelp = children.map { normalize($0.help) }.filter { !$0.isEmpty }.map(label)
-    let kinds = visible + childHelp + [idKind] + [help].compactMap(vetoKind)
+    let kinds = visible + childHelp + [idKind] + [normalize(help)].compactMap(vetoKind)
     // An identifier such as tab_stop_Allow may be shared by buttons with broader permissions.
     if kinds.contains(.alwaysAllow) { return .alwaysAllow }
     if kinds.contains(.deny) { return .deny }

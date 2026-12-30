@@ -29,13 +29,6 @@ from gemini_subagent.host import db, env, mcp_server, output, worker
 from gemini_subagent import mcp_common
 
 
-LEGACY_COLUMNS = {
-    "mode", "use_sandbox", "conversation_id", "model", "effort", "agent", "add_dirs", "json_schema",
-    "continue_latest", "disable_slash_commands", "settings", "project", "remote_agent", "skip_permissions",
-    "git_diff_stat", "token_usage", "denied_actions",
-}
-
-
 @pytest.fixture(autouse=True)
 def bus(tmp_path, monkeypatch):
     directory = tmp_path / "bus #1?"
@@ -54,7 +47,10 @@ def test_paths_and_launch_agent(tmp_path, bus, monkeypatch):
     plist = plistlib.loads(template)
     assert plist["Label"] == "com.local.gemini-subagent.worker"
     assert plist["ProgramArguments"] == ["__WORKER_BIN__"]
+    assert "WorkingDirectory" not in plist
     assert plist["EnvironmentVariables"]["GEMINI_BUS_MAX_WORKERS"] == "4"
+    assert "GEMINI_BUS_NOTIFY" not in plist["EnvironmentVariables"]
+    assert "GEMINI_BUS_NOTIFY_MIN_SECONDS" not in plist["EnvironmentVariables"]
     assert plist["ExitTimeOut"] >= int(plist["EnvironmentVariables"]["GEMINI_BUS_TASK_TIMEOUT"]) + 10
     assert plist["Umask"] == 0o077
     assert b".gemini_bus" not in template
@@ -65,17 +61,19 @@ def test_v3_schema_permissions_and_lock(bus):
     assert path == bus / "bus.db"
     for directory in (bus, db.get_logs_dir()):
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
-    with closing(worker.acquire_worker_lock()):
-        with pytest.raises(RuntimeError, match="already holds lock"):
-            worker.acquire_worker_lock()
-        for file in (path, db.write_host_state({}), db.request_env_refresh(), db.get_worker_lock_path()):
+    lock_path = db.get_worker_lock_path()
+    with closing(mcp_common.acquire_exclusive_lock(lock_path, label="gemini-bus worker")):
+        with pytest.raises(RuntimeError, match="holds"):
+            mcp_common.acquire_exclusive_lock(lock_path, label="gemini-bus worker")
+        for file in (path, db.write_host_state({}), db.request_env_refresh(), lock_path):
             assert stat.S_IMODE(file.stat().st_mode) == 0o600
     with closing(db.connect_db()) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         indexes = {r["name"]: r for r in conn.execute("PRAGMA index_list(tasks)")}
         assert indexes["idx_tasks_request_id"]["unique"] == indexes["idx_tasks_request_id"]["partial"] == 1
-    assert db.inspect_db_readonly()["schema_ready"]
+    info = db.inspect_db_readonly()
+    assert info["schema_ready"] and "legacy" not in info
     with pytest.raises(ValueError):
         db.derive_log_path("../unsafe")
 
@@ -206,22 +204,14 @@ def test_request_id_race_and_fingerprint(tmp_path):
             db.enqueue_command(command, cwd, request_id=invalid)
 
 
-def test_live_v2_reads_preserve_wal_and_v3_upgrade_preserves_queue(bus, tmp_path):
-    # Build a legacy file outside the initialization cache, then keep a v2 writer open.
-    original = tmp_path / "v2"
+def test_live_v3_reads_preserve_wal_and_v2_is_rejected(bus, tmp_path):
     cwd = str(tmp_path)
-    first, _ = db.enqueue_command("echo old", cwd, request_id="v2", workspace_key=cwd, bus_dir=original)
-    second, _ = db.enqueue_command("echo new", cwd, workspace_key=cwd, bus_dir=original)
-    original.rename(bus)
+    first, _ = db.enqueue_command("echo old", cwd, request_id="v3", workspace_key=cwd)
+    second, _ = db.enqueue_command("echo new", cwd, workspace_key=cwd)
     path = db.get_db_path()
     with closing(sqlite3.connect(path, isolation_level=None)) as writer:
         writer.execute("PRAGMA wal_autocheckpoint=0")
-        for name in LEGACY_COLUMNS:
-            writer.execute(f"ALTER TABLE tasks ADD COLUMN {name} TEXT")
-        writer.execute("CREATE INDEX idx_task_summary ON tasks(summary)")
-        writer.execute("PRAGMA user_version=2")
-        writer.execute("UPDATE tasks SET mode = 'shell', use_sandbox = 0")
-        writer.execute("UPDATE tasks SET rowid = 42, status = 'done', summary = 'wal' WHERE id = ?", (second["id"],))
+        writer.execute("UPDATE tasks SET status = 'done', summary = 'wal' WHERE id = ?", (second["id"],))
         writer.execute(
             "INSERT INTO workspace_quarantine VALUES (?, ?, 12345, ?, 'test')",
             (cwd, second["id"], db.utc_now_iso()),
@@ -229,43 +219,50 @@ def test_live_v2_reads_preserve_wal_and_v3_upgrade_preserves_queue(bus, tmp_path
         before = dir_snapshot(bus)
         assert before["bus.db-wal"][2]
         info = db.inspect_db_readonly()
-        assert info["schema_ready"] and info["schema_version"] == 2
+        assert info["schema_ready"] and info["schema_version"] == 3 and "legacy" not in info
         assert db.list_quarantined_workspaces_readonly() == info["quarantined"]
         assert info["quarantined"][0]["workspace_key"] == cwd
         assert db.get_task(second["id"])["summary"] == "wal"
-        tasks = db.list_tasks()
-        assert len(tasks) == 2 and all(not t.keys() & LEGACY_COLUMNS for t in tasks)
+        assert len(db.list_tasks()) == 2
         activity = db.query_workspace_host_activity(cwd)
         assert activity["active"][0]["task_id"] == first["id"] and activity["recent_completed_count"] == 1
-        with closing(db.connect_db_readonly()) as snapshot:
-            assert snapshot.execute("PRAGMA user_version").fetchone()[0] == 2
-            legacy = {r["name"] for r in snapshot.execute("PRAGMA table_info(tasks)")}
-            indexes = {r["name"] for r in snapshot.execute("PRAGMA index_list(tasks)")}
-        assert LEGACY_COLUMNS <= legacy and before == dir_snapshot(bus)
+        assert before == dir_snapshot(bus)
 
-    db.init_db()
-    assert db.inspect_db_readonly() == {**info, "schema_version": 3}
-    assert db.list_tasks() == tasks and db.get_task(first["id"])["status"] == "pending"
-    assert db.enqueue_command("echo old", cwd, request_id="v2")[1]
-    with closing(db.connect_db()) as conn:
-        assert {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")} == legacy - LEGACY_COLUMNS
-        assert {r["name"] for r in conn.execute("PRAGMA index_list(tasks)")} == indexes
-        assert conn.execute("SELECT rowid FROM tasks WHERE id = ?", (second["id"],)).fetchone()[0] == 42
-        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    # Downgrading to v2 must be rejected cleanly across read and write paths without mutation.
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA user_version=2")
+        conn.commit()
+    before_v2 = dir_snapshot(bus)
+    v2_info = db.inspect_db_readonly()
+    assert not v2_info["schema_ready"] and v2_info["schema_version"] == 2
+    assert db.list_quarantined_workspaces_readonly() is None
+    assert db.query_workspace_host_activity(cwd) == UNAVAILABLE
+    for op in (
+        db.init_db,
+        lambda: db.get_task(first["id"]),
+        db.list_tasks,
+        lambda: db.cancel_task(first["id"]),
+        lambda: db.unlock_workspace(unlock_all=True),
+        lambda: db.prune_tasks(keep_min=0, dry_run=True),
+    ):
+        with pytest.raises(sqlite3.DatabaseError, match="Unsupported host schema version 2"):
+            op()
+    assert dir_snapshot(bus) == before_v2
 
 
-def test_v2_missing_required_column_fails_readonly_schema_check(bus, tmp_path):
+def test_v3_missing_required_column_fails_readonly_schema_check(bus, tmp_path):
     path = db.init_db()
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("ALTER TABLE tasks RENAME COLUMN evidence_json TO legacy_evidence")
-        conn.execute("PRAGMA user_version=2")
+        conn.commit()
     before = dir_snapshot(bus)
     assert not db.inspect_db_readonly()["schema_ready"]
     assert db.list_quarantined_workspaces_readonly() is None
     assert dir_snapshot(bus) == before
+    with pytest.raises(sqlite3.DatabaseError, match="Missing required columns"):
+        db.init_db()
 
 
-@pytest.mark.parametrize("version", [2, db.CURRENT_SCHEMA_VERSION])
 @pytest.mark.parametrize("change", [
     "PRAGMA journal_mode=DELETE",
     "DROP INDEX idx_tasks_request_id",
@@ -273,18 +270,17 @@ def test_v2_missing_required_column_fails_readonly_schema_check(bus, tmp_path):
     "ALTER TABLE tasks RENAME TO old_tasks",
     "ALTER TABLE workspace_quarantine RENAME TO old_quarantine",
 ])
-def test_cancel_and_unlock_refuse_incomplete_schema(tmp_path, version, change):
+def test_cancel_and_unlock_refuse_incomplete_schema(tmp_path, change):
     task, _ = db.enqueue_command("true", str(tmp_path))
     quarantine(tmp_path)
     with closing(db.connect_db()) as conn:
-        conn.execute(f"PRAGMA user_version={version}")
         conn.execute(change).fetchall()
     with pytest.raises(sqlite3.OperationalError):
         db.cancel_task(task["id"])
     with pytest.raises(sqlite3.OperationalError):
         db.unlock_workspace(unlock_all=True)
     with closing(db.connect_db_readonly()) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == version
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == db.CURRENT_SCHEMA_VERSION
         tasks = "old_tasks" if change.endswith("old_tasks") else "tasks"
         locked = "old_quarantine" if change.endswith("old_quarantine") else "workspace_quarantine"
         assert conn.execute(f"SELECT status FROM {tasks}").fetchone()[0] == "pending"
@@ -360,7 +356,7 @@ def test_clone_snapshot_falls_back_and_removes_partial_pair(tmp_path, monkeypatc
         return -1
 
     monkeypatch.setattr(mcp_common, "_darwin_clonefileat", lambda: clone)
-    assert db._clone_snapshot(source, dest) is False
+    assert mcp_common.clone_sqlite_snapshot(source, dest, verify_subdirs=("logs",)) is False
     assert calls == [b"bus.db", b"bus.db-wal"]
     assert not dest.exists()
 
@@ -385,11 +381,11 @@ def test_clone_snapshot_validates_before_tightening_permissions(tmp_path, monkey
 
     monkeypatch.setattr(mcp_common, "_darwin_clonefileat", lambda: clone)
     if kind == "regular":
-        assert db._clone_snapshot(source, dest)
+        assert mcp_common.clone_sqlite_snapshot(source, dest, verify_subdirs=("logs",))
         assert stat.S_IMODE(dest.stat().st_mode) == 0o600
     else:
         with pytest.raises(OSError, match="Unsafe SQLite clone"):
-            db._clone_snapshot(source, dest)
+            mcp_common.clone_sqlite_snapshot(source, dest, verify_subdirs=("logs",))
         assert not os.path.lexists(dest)
     assert stat.S_IMODE(other.stat().st_mode) == 0o644
 
@@ -415,7 +411,7 @@ def test_clone_snapshot_rejects_foreign_owner_before_cloning(tmp_path, monkeypat
     else:
         monkeypatch.setattr(os, "stat", lookup)
     with pytest.raises(OSError, match="unsafe bus directory|not owned"):
-        db._clone_snapshot(source, dest)
+        mcp_common.clone_sqlite_snapshot(source, dest, verify_subdirs=("logs",))
     assert not dest.exists()
 
 
@@ -425,7 +421,7 @@ def test_hot_reads_retry_concurrent_commit_without_copying_db(tmp_path, monkeypa
     path = db.get_db_path()
     with closing(db.connect_db()) as writer:
         writer.execute("UPDATE tasks SET prompt = 'first'")
-        if not db._clone_snapshot(path, tmp_path / "bus.db"):
+        if not mcp_common.clone_sqlite_snapshot(path, tmp_path / "bus.db", verify_subdirs=("logs",)):
             pytest.skip("volume cannot clone the SQLite DB and WAL")
         original_stat = os.stat
         wal_stats = 0
@@ -473,6 +469,8 @@ def test_readonly_does_not_create_or_migrate(bus, tmp_path):
     assert db.query_workspace_host_activity(str(tmp_path)) == UNAVAILABLE
     assert db.get_task("missing") is None and db.list_tasks() == []
     assert db.list_quarantined_workspaces_readonly() == []
+    with pytest.raises(FileNotFoundError):
+        db.list_quarantined_workspaces_readonly(raise_on_missing=True)
     assert not bus.exists()
     bus.mkdir()
     with closing(sqlite3.connect(db.get_db_path())) as conn:
@@ -490,10 +488,9 @@ def test_readonly_does_not_create_or_migrate(bus, tmp_path):
     assert not db.inspect_db_readonly()["schema_ready"]
     assert not db.get_logs_dir().exists()
     assert dir_snapshot(bus) == before
-    db.init_db()
-    assert db.get_task("old")["status"] == "cancelled"
-    assert db.get_task("history")["status"] == "done"
-    assert db.inspect_db_readonly()["schema_version"] == 3
+    with pytest.raises(sqlite3.DatabaseError, match="Unsupported host schema version 0"):
+        db.init_db()
+    assert not db.inspect_db_readonly()["schema_ready"]
 
 
 @pytest.mark.parametrize("kind", ["symlink", "directory", "fifo"])
@@ -550,7 +547,7 @@ def test_activity_busy_snapshot_does_not_wait_with_zero_budget(tmp_path, monkeyp
         return original_open(name, flags, *args, **kwargs)
 
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(db, "_clone_snapshot", lambda *_: False)
+    monkeypatch.setattr(mcp_common, "clone_sqlite_snapshot", lambda *a, **kw: False)
     monkeypatch.setattr(os, "open", checkpoint)
     assert db.query_workspace_host_activity(str(tmp_path), busy_timeout_ms=0) == UNAVAILABLE
     assert attempts == ["bus.db"]
@@ -746,7 +743,7 @@ def test_apfs_workspace_mutex_quarantine_and_unlock(tmp_path, monkeypatch):
 def test_claim_darwin_mutex_matches_distinct_realpaths_by_inode(tmp_path, monkeypatch):
     root, alias, other = (str(tmp_path / name) for name in ("root", "alias", "other"))
     monkeypatch.setattr(sys, "platform", "darwin")
-    assert env.workspace_mutex_key(root) != env.workspace_mutex_key(alias)
+    assert mcp_common.workspace_mutex_key(root) != mcp_common.workspace_mutex_key(alias)
     monkeypatch.setattr(os.path, "samefile", lambda a, b: {str(a), str(b)} == {root, alias})
     first, second = [db.enqueue_command("true", path, workspace_key=path)[0] for path in (root, alias)]
     assert db.claim_next_task(busy_workspaces=[root]) is None
@@ -927,7 +924,7 @@ def test_set_task_pid_ignores_terminal_task(tmp_path):
     assert db.get_task(tid) == terminal
 
 
-def test_idle_poll_skips_write_transactions_and_rejects_only_pending_legacy(tmp_path, monkeypatch):
+def test_idle_poll_skips_write_transactions(tmp_path, monkeypatch):
     db.init_db()
     statements = []
     connect = db.connect_db
@@ -938,23 +935,11 @@ def test_idle_poll_skips_write_transactions_and_rejects_only_pending_legacy(tmp_
         return conn
 
     monkeypatch.setattr(db, "connect_db", traced)
+    assert not hasattr(db, "reject_legacy_tasks")
     assert db.refresh_quarantined_workspaces() == []
-    assert db.expire_queued_tasks() == db.reject_legacy_tasks() == 0
+    assert db.expire_queued_tasks() == 0
     assert db.claim_next_task() is None
     assert not any("BEGIN" in statement.upper() for statement in statements)
-
-    legacy, running, shell = [db.enqueue_command("true", str(tmp_path))[0]["id"] for _ in range(3)]
-    with closing(db.connect_db()) as conn:
-        conn.execute("UPDATE tasks SET kind = 'legacy' WHERE id IN (?, ?)", (legacy, running))
-        conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (running,))
-    statements.clear()
-    assert db.reject_legacy_tasks() == 1
-    assert "BEGIN IMMEDIATE;" in statements
-    rejected = db.get_task(legacy)
-    assert rejected["status"] == "failed" and rejected["exit_code"] == -4
-    assert "legacy non-shell" in rejected["summary"]
-    assert db.get_task(running)["status"] == "running"
-    assert db.get_task(shell)["status"] == "pending"
 
 
 def test_prune_retention_and_safe_post_commit_unlink(bus, tmp_path, monkeypatch):
@@ -1059,7 +1044,7 @@ def test_queue_expiry_includes_deadline(bus, tmp_path, fixed_now):
     db.enqueue_command("true", cwd, workspace_key=cwd)
     claimed = db.claim_next_task()
     claimed["queue_expires_at"] = fixed_now
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus, skip_shell_probe=True, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus, skip_shell_probe=True))
     instance.execute_task(claimed)
     assert db.get_task(claimed["id"])["status"] == "cancelled"
 
@@ -1089,13 +1074,18 @@ def test_prune_preserves_quarantined_task_and_log_until_unlock(tmp_path, monkeyp
     assert db.get_task(task["id"]) is None and not log.exists()
 
 
-def test_prune_dry_run_on_legacy_db_without_quarantine(tmp_path):
+def test_prune_dry_run_rejects_legacy_and_missing_quarantine_table(tmp_path):
     task, _ = db.enqueue_command("true", str(tmp_path))
     with closing(db.connect_db()) as conn:
         conn.execute("UPDATE tasks SET status='done', updated_at='2020-01-01'")
         conn.execute("DROP TABLE workspace_quarantine")
         conn.execute("PRAGMA user_version=1")
-    assert db.prune_tasks(keep_min=0, dry_run=True)["deleted_tasks"] == 1
+    with pytest.raises(sqlite3.DatabaseError, match="Unsupported host schema version 1"):
+        db.prune_tasks(keep_min=0, dry_run=True)
+    with closing(db.connect_db()) as conn:
+        conn.execute("PRAGMA user_version=3")
+    with pytest.raises(sqlite3.OperationalError):
+        db.prune_tasks(keep_min=0, dry_run=True)
     assert db.get_task(task["id"])["status"] == "done"
 
 
@@ -1129,7 +1119,6 @@ def runner(bus, tmp_path, monkeypatch):
         allowed_roots=[str(tmp_path)],
         poll_interval=0.05,
         skip_shell_probe=True,
-        notify=False,
         max_log_bytes=4096,
     )
     instance = worker.HostCommandWorker(config)
@@ -1161,7 +1150,6 @@ def test_worker_tick_shares_one_connection_and_one_quarantine_scan(bus, tmp_path
         return conn
 
     monkeypatch.setattr(db, "connect_db", traced)
-    monkeypatch.setattr(db, "reject_legacy_tasks", lambda **kw: pytest.fail("startup-only check"))
     # The quarantine blocks the claim after resolving the pending workspace.
     with ThreadPoolExecutor(max_workers=1) as pool:
         instance._tick(pool)
@@ -1269,7 +1257,7 @@ def test_exit_drain_accepts_bursts_until_idle_or_total_cap(bus, tmp_path, monkey
 def test_worker_child_permissions_under_private_umask(bus, tmp_path):
     cwd = str(tmp_path)
     task, _ = db.enqueue_command("mkdir project && touch project/file", cwd, workspace_key=cwd)
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus))
     previous_mask = os.umask(0o077)
     try:
         instance.execute_task(db.claim_next_task())
@@ -1403,6 +1391,8 @@ def test_finalize_sanitizes_footer_note(live_log):
     log = live_log.log_path.read_bytes()
     assert b"\nnote: before" + b" " * len(controls) + b"after\n" in log
     assert output.FOOTER.search(log)
+    pre_v21 = b"\n--- RESULT ---\nfinished_at: 2026-01-01T00:00:00Z\nstatus: done\nexit_code: 0\n"
+    assert not output.FOOTER.search(pre_v21)
 
 
 def test_finalized_running_log_keeps_cursor_and_hides_footer(live_log):
@@ -1819,6 +1809,34 @@ def test_host_info_quarantine_unknown_on_db_error(tmp_path, monkeypatch, failure
     assert "quarantined_workspaces" not in info and "cwd_quarantined" not in info
 
 
+def test_list_quarantined_workspaces_readonly_raise_flags(bus, tmp_path):
+    # Missing DB: [] by default, FileNotFoundError when raise_on_missing=True.
+    assert db.list_quarantined_workspaces_readonly(bus) == []
+    with pytest.raises(FileNotFoundError) as exc_missing:
+        db.list_quarantined_workspaces_readonly(bus, raise_on_missing=True)
+    assert str(db.get_db_path(bus)) in str(exc_missing.value)
+
+    # Busy DB: None by default, re-raises busy OperationalError when raise_on_busy=True.
+    db.init_db(bus)
+    journal = Path(f"{db.get_db_path(bus)}-journal")
+    journal.write_bytes(b"active")
+    try:
+        with db.db_busy_timeout(50):
+            assert db.list_quarantined_workspaces_readonly(bus) is None
+            with pytest.raises(sqlite3.OperationalError) as exc_busy:
+                db.list_quarantined_workspaces_readonly(bus, raise_on_busy=True)
+            assert mcp_common.is_db_busy_error(exc_busy.value)
+    finally:
+        journal.unlink(missing_ok=True)
+
+    # Non-busy DB errors and symlinked DB still return None even with raise flags enabled.
+    db.get_db_path(bus).write_bytes(b"corrupt")
+    assert db.list_quarantined_workspaces_readonly(bus, raise_on_busy=True, raise_on_missing=True) is None
+    db.get_db_path(bus).unlink()
+    db.get_db_path(bus).symlink_to(tmp_path / "missing-target")
+    assert db.list_quarantined_workspaces_readonly(bus, raise_on_busy=True, raise_on_missing=True) is None
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("failure", ["corrupt", "future", "symlink"])
 async def test_non_health_tools_reject_unsafe_database(tmp_path, mcp_session, failure, caplog):
@@ -1989,7 +2007,7 @@ def test_symlinked_bus_dir_rejected_everywhere(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         db.connect_db_readonly(sym_bus)
     with pytest.raises(OSError):
-        worker.acquire_worker_lock(sym_bus)
+        mcp_common.acquire_exclusive_lock(db.get_worker_lock_path(sym_bus), label="gemini-bus worker")
     assert db.read_host_state(sym_bus) is None
     assert db.query_workspace_host_activity(str(tmp_path), bus_dir=sym_bus) == UNAVAILABLE
 
@@ -2260,9 +2278,9 @@ def test_sanitization_whitespace_workspace_key_none_prompt_and_nul_cwd(tmp_path,
     with pytest.raises(ValueError):
         db.canonicalize_cwd(f"{repo}\x00bad")
 
-    assert not env.paths_overlap("   ", cwd_now)
-    assert not env.paths_overlap(cwd_now, "   ")
-    assert not env.paths_overlap("/tmp\x00a", "/tmp\x00a")
+    assert not mcp_common.paths_overlap("   ", cwd_now)
+    assert not mcp_common.paths_overlap(cwd_now, "   ")
+    assert not mcp_common.paths_overlap("/tmp\x00a", "/tmp\x00a")
     assert not env.is_cwd_allowed(f"{repo}\x00bad", [str(tmp_path)])
 
     with pytest.raises(ValueError):
@@ -2305,7 +2323,7 @@ def test_sanitization_whitespace_workspace_key_none_prompt_and_nul_cwd(tmp_path,
     bad_task = db.get_task(tid)
     assert bad_task["status"] == "running" and bad_task["prompt"] is None
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("spawned corrupt task"))
-    w = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=db.get_bus_dir(), skip_shell_probe=True, notify=False))
+    w = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=db.get_bus_dir(), skip_shell_probe=True))
     w.execute_task(bad_task)
     failed = db.get_task(tid)
     assert failed["status"] == "failed" and failed["exit_code"] == -4
@@ -2334,7 +2352,7 @@ def test_worker_survives_transient_sqlite_busy_during_execution(bus, tmp_path, m
     monkeypatch.setattr(db, "set_task_pid", flaky_set_pid)
 
     instance = worker.HostCommandWorker(
-        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(tmp_path)], skip_shell_probe=True, notify=False)
+        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(tmp_path)], skip_shell_probe=True)
     )
     instance.execute_task(claimed)
     finished = db.get_task(task["id"], bus_dir=bus)
@@ -2352,7 +2370,7 @@ def test_worker_skips_stdout_close_while_reader_alive(bus, tmp_path, monkeypatch
     assert claimed is not None
 
     instance = worker.HostCommandWorker(
-        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(tmp_path)], skip_shell_probe=True, notify=False)
+        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(tmp_path)], skip_shell_probe=True)
     )
     reader_started = threading.Event()
     release_reader = threading.Event()
@@ -2469,27 +2487,27 @@ def test_cli_hints_use_current_doctor_and_unlock_commands(bus, tmp_path, monkeyp
 
 
 def test_worker_lock_rejects_fifos_and_symlinks(bus, tmp_path):
-    # acquire_worker_lock rejects FIFO without hanging and rejects symlinks.
+    # acquire_exclusive_lock rejects FIFO without hanging and rejects symlinks.
     db.init_db(bus)
     lock_path = db.get_worker_lock_path(bus)
     lock_path.unlink(missing_ok=True)
     os.mkfifo(lock_path)
     t0 = time.monotonic()
     with pytest.raises(OSError, match="non-regular"):
-        worker.acquire_worker_lock(bus)
+        mcp_common.acquire_exclusive_lock(lock_path, label="gemini-bus worker")
     assert time.monotonic() - t0 < 1.0
     lock_path.unlink()
     target = tmp_path / "lock-target"
     target.write_text("x")
     lock_path.symlink_to(target)
     with pytest.raises(OSError):
-        worker.acquire_worker_lock(bus)
+        mcp_common.acquire_exclusive_lock(lock_path, label="gemini-bus worker")
     lock_path.unlink()
 
 
 def test_worker_refreshes_base_environment_without_shell(bus):
     # _refresh_env updates _exec_env and _env_meta atomically under _lock.
-    w = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True, notify=False))
+    w = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True))
     w._refresh_env()
     assert w._env_meta["env_source"] == "base"
 
@@ -2622,7 +2640,6 @@ def test_worker_tuning_fallbacks_and_allowed_roots(bus, monkeypatch, caplog):
         "GEMINI_BUS_TASK_TIMEOUT": "1.5",
         "GEMINI_BUS_QUEUE_TTL": "bad",
         "GEMINI_BUS_MAX_LOG_BYTES": " ",
-        "GEMINI_BUS_NOTIFY_MIN_SECONDS": "-inf",
         "GEMINI_BUS_HEARTBEAT_INTERVAL": "Inf",
         "GEMINI_BUS_RETENTION_DAYS": "none",
         "GEMINI_BUS_RETENTION_MIN": "NaN",
@@ -2645,19 +2662,6 @@ def test_worker_tuning_fallbacks_and_allowed_roots(bus, monkeypatch, caplog):
     monkeypatch.setenv("GEMINI_BUS_ALLOWED_ROOTS", "relative/only")
     with pytest.raises(ValueError, match="no valid absolute paths"):
         worker.WorkerConfig.from_env()
-
-
-def test_notification_passes_literal_argv(monkeypatch):
-    monkeypatch.setattr(sys, "platform", "darwin")
-    calls = []
-    monkeypatch.setattr(subprocess, "run", lambda args, **kw: calls.append(args))
-    message = '--"\\\r\n'.ljust(179, "长") + "\\discard"
-    worker.send_notification('a"b\\c\rd\ne', message)
-    assert calls == [[
-        "/usr/bin/osascript", "-e", "on run argv",
-        "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
-        "-e", "end run", "--", '--"\\  '.ljust(179, "长") + "\\", 'a"b\\c d e',
-    ]]
 
 
 def test_execution_env_and_allowed_root_boundaries(tmp_path):
@@ -2755,7 +2759,7 @@ def test_worker_security_controls_ttl_env_and_wait_clamping(bus, tmp_path, monke
     c1 = db.claim_next_task(bus_dir=bus)
     assert c1 is not None
     w_disabled = worker.HostCommandWorker(
-        worker.WorkerConfig(bus_dir=bus, allow_host_commands=False, skip_shell_probe=True, notify=False)
+        worker.WorkerConfig(bus_dir=bus, allow_host_commands=False, skip_shell_probe=True)
     )
     w_disabled.execute_task(c1)
     r1 = db.get_task(t1["id"], bus_dir=bus)
@@ -2770,7 +2774,7 @@ def test_worker_security_controls_ttl_env_and_wait_clamping(bus, tmp_path, monke
     c2 = db.claim_next_task(bus_dir=bus)
     assert c2 is not None
     w_roots = worker.HostCommandWorker(
-        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(allowed)], skip_shell_probe=True, notify=False)
+        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(allowed)], skip_shell_probe=True)
     )
     w_roots.execute_task(c2)
     r2 = db.get_task(t2["id"], bus_dir=bus)
@@ -2788,7 +2792,7 @@ def test_worker_security_controls_ttl_env_and_wait_clamping(bus, tmp_path, monke
 def test_completion_retries_are_bounded_and_release_workspace(bus, tmp_path, monkeypatch, caplog, failures):
     cwd = str(tmp_path)
     task, _ = db.enqueue_command("true", cwd, workspace_key=cwd)
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus))
     instance._busy_workspaces.add(cwd)
     complete = db.complete_task
     budgets = []
@@ -2834,7 +2838,7 @@ def test_deferred_completion_drops_conflict_and_bounds_queue(bus, tmp_path):
     task, _ = db.enqueue_command("true", cwd, workspace_key=cwd)
     claimed = db.claim_next_task()
     assert claimed is not None
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus))
     instance._queue_pending_completion(
         task["id"],
         {"status": "done", "exit_code": 0, "summary": "ok"},
@@ -2855,7 +2859,7 @@ def test_deferred_completion_drops_conflict_and_bounds_queue(bus, tmp_path):
 
 @pytest.mark.parametrize("still_busy", [False, True])
 def test_worker_stop_flushes_last_deferred_completion(bus, tmp_path, monkeypatch, still_busy):
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus, skip_shell_probe=True, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus, skip_shell_probe=True))
     task, _ = db.enqueue_command("echo finished", str(tmp_path))
     tick, complete = instance._tick, db.complete_task
     attempts = []
@@ -2892,7 +2896,7 @@ def test_worker_stop_flushes_last_deferred_completion(bus, tmp_path, monkeypatch
 @pytest.mark.parametrize("survivor", ["leader", "grandchild", "background"])
 def test_worker_quarantines_surviving_process_group(bus, tmp_path, monkeypatch, survivor):
     cwd = str(tmp_path)
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus))
     task, _ = db.enqueue_command("true", cwd, workspace_key=cwd)
     claimed = db.claim_next_task()
     tid = task["id"]
@@ -2960,7 +2964,7 @@ def test_quarantine_write_retries_before_completion(bus, tmp_path, monkeypatch):
     cwd = str(tmp_path)
     task, _ = db.enqueue_command("true", cwd, workspace_key=cwd)
     tid = task["id"]
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus))
     monkeypatch.setattr(worker, "_process_group_survived", lambda proc: True)
     monkeypatch.setattr(worker, "COMPLETE_RETRY_DELAYS", ())
 
@@ -2982,7 +2986,7 @@ def test_quarantine_write_retries_before_completion(bus, tmp_path, monkeypatch):
 def test_runtime_quarantine_can_expire_before_next_probe(bus, tmp_path, monkeypatch):
     other, cwd = str(tmp_path / "other"), str(tmp_path / "cwd")
     Path(cwd).mkdir()
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus))
     db.quarantine_workspace(other, "task_1_deadbeef", None, "unresolved group")
     instance._sync_quarantine_workspace_probes()
     db.enqueue_command("true", cwd, workspace_key=cwd)
@@ -2998,7 +3002,7 @@ def test_runtime_quarantine_can_expire_before_next_probe(bus, tmp_path, monkeypa
 
 def test_worker_lingering_child_cleanup(bus, tmp_path):
     w = worker.HostCommandWorker(
-        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(tmp_path)], skip_shell_probe=True, notify=False)
+        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(tmp_path)], skip_shell_probe=True)
     )
     pid_file = tmp_path / "bg.pid"
     cmd = "sleep 30 >/dev/null 2>&1 & echo $! > bg.pid; echo done-leader"
@@ -3069,7 +3073,6 @@ def test_disallowed_paths_skip_git_probe_and_hide_existence(bus, tmp_path, monke
             allowed_roots=[str(allowed)],
             max_workspace_probes_per_tick=1,
             skip_shell_probe=True,
-            notify=False,
         )
     )
     assert not w_roots._sync_pending_workspace_keys()
@@ -3081,7 +3084,7 @@ def test_disallowed_paths_skip_git_probe_and_hide_existence(bus, tmp_path, monke
     probed.clear()
     t_dis, _ = db.enqueue_command("echo disabled", str(allowed), bus_dir=bus)
     w_disabled = worker.HostCommandWorker(
-        worker.WorkerConfig(bus_dir=bus, allow_host_commands=False, skip_shell_probe=True, notify=False)
+        worker.WorkerConfig(bus_dir=bus, allow_host_commands=False, skip_shell_probe=True)
     )
     assert not w_disabled._sync_pending_workspace_keys()
     assert probed == []
@@ -3111,7 +3114,7 @@ def test_disallowed_paths_skip_git_probe_and_hide_existence(bus, tmp_path, monke
     assert "does not exist" in r_in["summary"]
 
 
-def test_activity_excludes_expired_pending_and_handles_legacy_schema(bus, tmp_path):
+def test_activity_excludes_expired_pending_and_rejects_legacy_schema(bus, tmp_path):
     db.init_db(bus)
     repo = str(tmp_path / "repo")
     Path(repo).mkdir()
@@ -3128,7 +3131,7 @@ def test_activity_excludes_expired_pending_and_handles_legacy_schema(bus, tmp_pa
     assert [item["task_id"] for item in activity["active"]] == [t_live["id"]]
     assert activity["latest_shell_at"] != future_updated
 
-    # Legacy tasks table without queue_expires_at still works read-only.
+    # Legacy tasks table without queue_expires_at is rejected (requires schema v3).
     legacy_bus = tmp_path / "legacy-bus"
     legacy_bus.mkdir()
     with closing(sqlite3.connect(legacy_bus / "bus.db")) as conn:
@@ -3142,9 +3145,7 @@ def test_activity_excludes_expired_pending_and_handles_legacy_schema(bus, tmp_pa
             (repo, repo, now, now),
         )
         conn.commit()
-    legacy_act = db.query_workspace_host_activity(repo, bus_dir=legacy_bus)
-    assert legacy_act["available"]
-    assert [item["task_id"] for item in legacy_act["active"]] == ["task_1_deadbeef"]
+    assert db.query_workspace_host_activity(repo, bus_dir=legacy_bus) == UNAVAILABLE
 
 
 def test_startup_recover_stale_tasks_retries_busy_and_propagates(bus, monkeypatch):
@@ -3166,7 +3167,7 @@ def test_startup_recover_stale_tasks_retries_busy_and_propagates(bus, monkeypatc
 
     monkeypatch.setattr(db, "recover_stale_tasks", flaky_recover)
     monkeypatch.setattr(db, "reset_pending_workspace_keys", lambda bus_dir=None: (_ for _ in ()).throw(_StopAfterRecovery()))
-    w1 = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True, notify=False))
+    w1 = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True))
     with pytest.raises(_StopAfterRecovery):
         w1.run_forever()
     assert attempts["n"] == 3 and len(sleeps) == 2
@@ -3180,11 +3181,11 @@ def test_startup_recover_stale_tasks_retries_busy_and_propagates(bus, monkeypatc
         raise sqlite3.OperationalError("database is busy")
 
     monkeypatch.setattr(db, "recover_stale_tasks", always_busy)
-    w2 = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True, notify=False))
+    w2 = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True))
     with pytest.raises(sqlite3.OperationalError, match="busy"):
         w2.run_forever()
     assert attempts["n"] == 5 and len(sleeps) == 4
-    with closing(worker.acquire_worker_lock(bus)):
+    with closing(mcp_common.acquire_exclusive_lock(db.get_worker_lock_path(bus), label="gemini-bus worker")):
         pass
 
     # 3. Non-busy errors propagate immediately without retrying.
@@ -3196,7 +3197,7 @@ def test_startup_recover_stale_tasks_retries_busy_and_propagates(bus, monkeypatc
         raise RuntimeError("fatal recovery failure")
 
     monkeypatch.setattr(db, "recover_stale_tasks", fatal_recover)
-    w3 = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True, notify=False))
+    w3 = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True))
     with pytest.raises(RuntimeError, match="fatal recovery failure"):
         w3.run_forever()
     assert attempts["n"] == 1 and sleeps == []
@@ -3255,7 +3256,7 @@ def test_stdout_reader_starts_before_set_task_pid(bus, tmp_path, monkeypatch):
     assert claimed is not None
 
     instance = worker.HostCommandWorker(
-        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(tmp_path)], skip_shell_probe=True, notify=False)
+        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(tmp_path)], skip_shell_probe=True)
     )
     drain_started = threading.Event()
     real_drain = instance._drain_stream
@@ -3293,7 +3294,7 @@ def test_quarantine_probe_failed_retries_after_backoff(bus, tmp_path, monkeypatc
         return env.WorkspaceProbeResult(str(root), "git_root")
 
     monkeypatch.setattr(env, "probe_workspace_key", flaky_probe)
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True))
 
     instance._sync_quarantine_workspace_probes()
     assert calls["n"] == 1
@@ -3315,26 +3316,25 @@ def test_quarantine_probe_failed_retries_after_backoff(bus, tmp_path, monkeypatc
     assert calls["n"] == 2
 
 
-def test_migrate_v1_without_kind_keeps_legacy_tasks_out_of_shell_queue(bus, tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_v1_and_v2_schemas_rejected_without_mutation(bus, tmp_path, version):
     bus.mkdir()
-    with closing(sqlite3.connect(db.get_db_path(bus))) as conn:
+    db_path = db.get_db_path(bus)
+    with closing(sqlite3.connect(db_path)) as conn:
         conn.execute(
             "CREATE TABLE tasks (id TEXT PRIMARY KEY, prompt TEXT NOT NULL, cwd TEXT NOT NULL, "
             "status TEXT NOT NULL, exit_code INTEGER, summary TEXT, log_path TEXT NOT NULL, "
             "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
         )
         conn.execute("INSERT INTO tasks VALUES ('old', 'legacy', '/', 'pending', NULL, NULL, '', '', '')")
-        conn.execute("PRAGMA user_version = 1;")
+        conn.execute(f"PRAGMA user_version = {version};")
         conn.commit()
-    assert not db.inspect_db_readonly(bus)["schema_ready"]
-    db.init_db(bus)
-    assert db.inspect_db_readonly(bus)["schema_ready"]
-    with closing(db.connect_db(bus)) as conn:
-        cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks);").fetchall()}
-    assert not cols.intersection(LEGACY_COLUMNS)
-    assert db.get_task("old")["kind"] != "shell" and db.reject_legacy_tasks() == 1
-    task, dedup = db.enqueue_command("echo migrated", str(tmp_path), bus_dir=bus)
-    assert not dedup and task["kind"] == "shell" and not task.keys() & LEGACY_COLUMNS
+    before_bytes = db_path.read_bytes()
+    info = db.inspect_db_readonly(bus)
+    assert info["schema_version"] == version and info["schema_ready"] is False
+    with pytest.raises(sqlite3.DatabaseError, match=f"Unsupported host schema version {version}"):
+        db.init_db(bus)
+    assert db_path.read_bytes() == before_bytes
 
 
 def test_commands_reject_nul_and_task_ids_require_ascii_digits(tmp_path):
@@ -3354,7 +3354,7 @@ def test_cleanup_permission_error_and_env_refresh_marker_safety(bus, tmp_path, m
     assert not worker._process_group_survived(SimpleNamespace(pid=12345, poll=lambda: 0))
 
     db.init_db(bus)
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True))
     refreshes = {"n": 0}
     monkeypatch.setattr(instance, "_refresh_env", lambda *_: refreshes.__setitem__("n", refreshes["n"] + 1))
 
@@ -3376,7 +3376,7 @@ def test_cleanup_permission_error_and_env_refresh_marker_safety(bus, tmp_path, m
     assert refreshes["n"] == 1 and not marker.exists()
 
 
-def test_cancel_and_unlock_preserve_v2_schema_and_skip_missing_bus(bus, tmp_path):
+def test_cancel_and_unlock_reject_v2_schema_and_skip_missing_bus(bus, tmp_path):
     # Missing bus must return immediately without creating directories or bus.db.
     missing_cancel = db.cancel_task("task_1_deadbeef", bus_dir=bus)
     assert missing_cancel["status"] is None and missing_cancel["cancelled"] is False
@@ -3385,23 +3385,21 @@ def test_cancel_and_unlock_preserve_v2_schema_and_skip_missing_bus(bus, tmp_path
     assert not bus.exists()
 
     # Symlinked bus directory must be rejected.
-    real_bus = tmp_path / "real-v2-bus"
+    real_bus = tmp_path / "real-v3-bus"
     cwd = str(tmp_path)
     pending, _ = db.enqueue_command("echo pending", cwd, workspace_key=cwd, bus_dir=real_bus)
     running, _ = db.enqueue_command("echo running", cwd, workspace_key=cwd, bus_dir=real_bus)
-    sym_bus = tmp_path / "sym-v2-bus"
+    sym_bus = tmp_path / "sym-v3-bus"
     sym_bus.symlink_to(real_bus)
     with pytest.raises(OSError):
         db.cancel_task(pending["id"], bus_dir=sym_bus)
     with pytest.raises(OSError):
         db.unlock_workspace(cwd, bus_dir=sym_bus)
 
-    # Downgrade real_bus to a live schema-v2 database with legacy columns and quarantine row.
+    # Downgrading real_bus to schema v2 must be rejected cleanly without modifying rows.
     real_bus.rename(bus)
     db_path = db.get_db_path(bus)
     with closing(sqlite3.connect(db_path, isolation_level=None)) as conn:
-        for col in LEGACY_COLUMNS:
-            conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
         conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (running["id"],))
         conn.execute(
             "INSERT INTO workspace_quarantine VALUES (?, ?, 4242, ?, 'live v2 test')",
@@ -3409,94 +3407,24 @@ def test_cancel_and_unlock_preserve_v2_schema_and_skip_missing_bus(bus, tmp_path
         )
         conn.execute("PRAGMA user_version = 2;")
 
+    with pytest.raises(sqlite3.DatabaseError, match="Unsupported host schema version 2"):
+        db.cancel_task(pending["id"], bus_dir=bus)
+    with pytest.raises(sqlite3.DatabaseError, match="Unsupported host schema version 2"):
+        db.unlock_workspace(cwd, bus_dir=bus)
+
+    with closing(db.connect_db_readonly(bus)) as snap:
+        assert snap.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert snap.execute("SELECT status FROM tasks WHERE id = ?", (pending["id"],)).fetchone()[0] == "pending"
+        assert snap.execute("SELECT COUNT(*) FROM workspace_quarantine").fetchone()[0] == 1
+
+    # Restoring v3 allows cancel_task and unlock_workspace to succeed cleanly.
+    with closing(sqlite3.connect(db_path, isolation_level=None)) as conn:
+        conn.execute("PRAGMA user_version = 3;")
     res_pending = db.cancel_task(pending["id"], bus_dir=bus)
     assert res_pending["cancelled"] is True and res_pending["status"] == "cancelled"
     res_running = db.cancel_task(running["id"], bus_dir=bus)
     assert res_running["cancelled"] is True and res_running["status"] == "cancelling"
     assert db.unlock_workspace(cwd, bus_dir=bus) == [cwd]
-
-    # Schema version and legacy v2 columns must remain untouched (no v2 -> v3 upgrade).
-    with closing(db.connect_db_readonly(bus)) as snap:
-        assert snap.execute("PRAGMA user_version").fetchone()[0] == 2
-        cols = {row["name"] for row in snap.execute("PRAGMA table_info(tasks)")}
-        assert LEGACY_COLUMNS <= cols
-        assert snap.execute("SELECT status FROM tasks WHERE id = ?", (pending["id"],)).fetchone()[0] == "cancelled"
-        assert snap.execute("SELECT cancel_requested FROM tasks WHERE id = ?", (running["id"],)).fetchone()[0] == 1
-        assert snap.execute("SELECT COUNT(*) FROM workspace_quarantine").fetchone()[0] == 0
-
-
-def test_migrate_schema_drops_legacy_indexes_rebuilds_required_and_coalesces_nulls(bus, tmp_path):
-    bus.mkdir()
-    db_path = db.get_db_path(bus)
-    with closing(sqlite3.connect(db_path)) as conn:
-        conn.execute(
-            """
-            CREATE TABLE tasks (
-                id TEXT PRIMARY KEY,
-                kind TEXT,
-                prompt TEXT,
-                cwd TEXT,
-                timeout_seconds INTEGER,
-                status TEXT,
-                exit_code INTEGER,
-                summary TEXT,
-                log_path TEXT,
-                started_at TEXT,
-                pid INTEGER,
-                cancel_requested INTEGER,
-                workspace_key TEXT,
-                request_id TEXT,
-                request_fingerprint TEXT,
-                queue_expires_at TEXT,
-                output_lines INTEGER,
-                log_bytes INTEGER,
-                log_capped INTEGER,
-                readable_lines INTEGER,
-                truncated INTEGER,
-                evidence_json TEXT,
-                created_at TEXT,
-                updated_at TEXT,
-                conversation_id TEXT,
-                mode TEXT
-            )
-            """
-        )
-        # Non-unique legacy index shadowing required unique idx_tasks_request_id.
-        conn.execute("CREATE INDEX idx_tasks_request_id ON tasks (request_id)")
-        # Indexes referencing dropped columns directly and via partial WHERE clause.
-        conn.execute("CREATE INDEX idx_legacy_conv ON tasks (conversation_id)")
-        conn.execute("CREATE INDEX idx_legacy_combo ON tasks (status, conversation_id)")
-        conn.execute("CREATE INDEX idx_partial_mode ON tasks (status) WHERE mode = 'shell'")
-        # Valid custom index over a surviving column should be preserved.
-        conn.execute("CREATE INDEX idx_custom_summary ON tasks (summary)")
-        # Legacy row with NULLs in newly NOT NULL columns.
-        conn.execute(
-            """
-            INSERT INTO tasks (id, kind, prompt, cwd, status, log_path, cancel_requested,
-                               log_capped, truncated, created_at, updated_at, request_id, conversation_id, mode)
-            VALUES ('task_1_deadbeef', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'r1', 'c1', 'shell')
-            """
-        )
-        conn.execute("PRAGMA user_version = 2;")
-        conn.commit()
-
-    db.init_db(bus)
-    assert db.inspect_db_readonly(bus)["schema_ready"]
-    with closing(db.connect_db(bus)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
-        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        indexes = {r["name"]: r for r in conn.execute("PRAGMA index_list(tasks)")}
-        assert indexes["idx_tasks_request_id"]["unique"] == 1
-        assert indexes["idx_tasks_request_id"]["partial"] == 1
-        assert "idx_custom_summary" in indexes
-        assert not {"idx_legacy_conv", "idx_legacy_combo", "idx_partial_mode"} & indexes.keys()
-
-    row = db.get_task("task_1_deadbeef", bus_dir=bus)
-    assert row is not None
-    assert row["kind"] == "legacy" and row["status"] == "failed"
-    assert row["prompt"] == "" and row["cwd"] == "" and row["log_path"] == ""
-    assert row["cancel_requested"] is False and row["log_capped"] is False and row["truncated"] is False
-    assert row["created_at"] == "" and row["updated_at"] == ""
 
 
 def test_future_schema_version_rejected(bus, tmp_path):
@@ -3545,7 +3473,7 @@ def test_subagent_allow_nested_stripped_from_worker_and_build_env(bus, tmp_path,
     claimed = db.claim_next_task(bus_dir=bus)
     assert claimed is not None
     instance = worker.HostCommandWorker(
-        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(tmp_path)], skip_shell_probe=True, notify=False)
+        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(tmp_path)], skip_shell_probe=True)
     )
     # Even if mutated directly into _exec_env, _execute_task must pop SUBAGENT_ALLOW_NESTED.
     instance._exec_env["SUBAGENT_ALLOW_NESTED"] = "1"
@@ -3581,7 +3509,7 @@ def test_is_cwd_allowed_unconditional_validation_and_worker_canonical_popen_cwd(
 
     monkeypatch.setattr(subprocess, "Popen", spy_popen)
     instance = worker.HostCommandWorker(
-        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(tmp_path / "allowed")], skip_shell_probe=True, notify=False)
+        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(tmp_path / "allowed")], skip_shell_probe=True)
     )
     instance.execute_task(claimed)
     assert seen_cwds == [os.path.realpath(str(real_dir))]
@@ -3595,7 +3523,7 @@ def test_is_cwd_allowed_unconditional_validation_and_worker_canonical_popen_cwd(
     assert rel_claimed is not None
     seen_cwds.clear()
     unrestricted = worker.HostCommandWorker(
-        worker.WorkerConfig(bus_dir=bus, allowed_roots=[], skip_shell_probe=True, notify=False)
+        worker.WorkerConfig(bus_dir=bus, allowed_roots=[], skip_shell_probe=True)
     )
     unrestricted.execute_task(rel_claimed)
     assert seen_cwds == []
@@ -3638,7 +3566,7 @@ def test_recover_stale_tasks_quarantines_live_pgid_despite_malformed_workspace_k
 
 def test_write_host_state_cached_quarantine_avoids_worker_thread_race(bus, tmp_path):
     db.init_db(bus)
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True))
     stale = [{"workspace_key": str(tmp_path), "task_id": "task_1_deadbeef", "pgid": 4242}]
     instance._write_host_state(force=True, quarantined=stale)
     assert db.read_host_state(bus_dir=bus)["quarantined_workspaces"] == stale
@@ -3705,7 +3633,6 @@ def test_worker_concurrent_multi_workspace_and_same_workspace_serialization(bus,
         max_workers=2,
         poll_interval=0.05,
         skip_shell_probe=True,
-        notify=False,
     )
     instance = worker.HostCommandWorker(cfg)
     thread = threading.Thread(target=instance.run_forever, daemon=True)
@@ -3850,18 +3777,17 @@ def test_probe_login_shell_env_strips_polluting_vars_and_skips_killpg_after_reap
     assert killpg_calls == []
 
 
-def test_request_id_fallback_fingerprint_ws_key_control_chars_and_server_version(bus, tmp_path):
+def test_request_id_missing_fingerprint_ws_key_control_chars_and_server_version(bus, tmp_path):
     cwd = str(tmp_path)
-    task, dedup = db.enqueue_command("echo legacy-fp", cwd, timeout_seconds=30, request_id="legacy-fp", bus_dir=bus)
+    task, dedup = db.enqueue_command("echo fp-check", cwd, timeout_seconds=30, request_id="fp-check", bus_dir=bus)
     assert not dedup
     with closing(db.connect_db(bus)) as conn:
         conn.execute("UPDATE tasks SET request_fingerprint = NULL WHERE id = ?", (task["id"],))
 
-    # Matching payload deduplicates via fallback fingerprint; differing payload raises conflict.
-    same, dedup2 = db.enqueue_command("echo legacy-fp", cwd, timeout_seconds=30, request_id="legacy-fp", bus_dir=bus)
-    assert dedup2 and same["id"] == task["id"]
-    with pytest.raises(db.RequestIdConflictError):
-        db.enqueue_command("echo different", cwd, timeout_seconds=30, request_id="legacy-fp", bus_dir=bus)
+    # Missing stored request_fingerprint fails closed instead of falling back to legacy recomputation.
+    with pytest.raises(db.RequestIdConflictError) as exc:
+        db.enqueue_command("echo fp-check", cwd, timeout_seconds=30, request_id="fp-check", bus_dir=bus)
+    assert exc.value.existing_task_id == task["id"]
 
     # Symlinked workspace_key targeting a path with control chars is rejected after canonicalization.
     ws_link = tmp_path / "ws-link"
@@ -3869,7 +3795,7 @@ def test_request_id_fallback_fingerprint_ws_key_control_chars_and_server_version
     with pytest.raises(ValueError, match="workspace_key must not contain control characters"):
         db.enqueue_command("echo hi", cwd, workspace_key=str(ws_link), bus_dir=bus)
 
-    assert "gemini-bus v2.1.0" in mcp_server.SERVER_INSTRUCTIONS
+    assert f"gemini-bus v{mcp_server.__version__}" in mcp_server.SERVER_INSTRUCTIONS
     assert "gemini-bus v2.0" not in mcp_server.SERVER_INSTRUCTIONS
 
 
@@ -3905,7 +3831,7 @@ def test_write_host_state_refreshes_immediately_when_quarantine_invalidated_duri
     db.init_db(bus)
     now = [10.0]
     monkeypatch.setattr(worker.time, "monotonic", lambda: now[0])
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, heartbeat_interval=20.0, skip_shell_probe=True, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, heartbeat_interval=20.0, skip_shell_probe=True))
     instance._write_host_state(force=True, quarantined=[])
     assert db.read_host_state(bus_dir=bus)["quarantined_workspaces"] == []
 
@@ -3920,7 +3846,7 @@ def test_write_host_state_refreshes_immediately_when_quarantine_invalidated_duri
 
 def test_pending_completion_eviction_preserves_quarantines_and_flushes_orphans(bus, tmp_path, monkeypatch):
     db.init_db(bus)
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True))
     fields = {"status": "done", "exit_code": 0, "summary": "ok"}
 
     # 1. Prefer evicting oldest task NOT present in _pending_quarantines.
@@ -3973,10 +3899,8 @@ def test_all_write_paths_reject_in_place_future_schema_when_cache_warm(bus, tmp_
     cwd = str(tmp_path)
     pending, _ = db.enqueue_command("echo pending", cwd, workspace_key=cwd, bus_dir=bus)
     running, _ = db.enqueue_command("echo running", cwd, workspace_key=cwd, bus_dir=bus)
-    legacy, _ = db.enqueue_command("echo legacy", cwd, workspace_key=cwd, bus_dir=bus)
     db.claim_next_task(bus_dir=bus)  # claims pending -> running
     with closing(db.connect_db(bus)) as conn:
-        conn.execute("UPDATE tasks SET kind = 'legacy' WHERE id = ?", (legacy["id"],))
         conn.execute("UPDATE tasks SET queue_expires_at = '2020-01-01T00:00:00Z' WHERE id = ?", (running["id"],))
     db.quarantine_workspace(str(tmp_path / "q"), "task_1_deadbeef", 12345, "test", bus_dir=bus)
     monkeypatch.setattr(db, "_is_pgid_alive", lambda pid: False)
@@ -3994,7 +3918,6 @@ def test_all_write_paths_reject_in_place_future_schema_when_cache_warm(bus, tmp_
             lambda: db.update_task_workspace_keys({running["id"]: cwd}, bus_dir=bus),
             lambda: db.update_task_workspace_keys({running["id"]: cwd}, bus_dir=bus, conn=borrowed),
             lambda: db.reset_pending_workspace_keys(bus_dir=bus),
-            lambda: db.reject_legacy_tasks(bus_dir=bus),
             lambda: db.expire_queued_tasks(bus_dir=bus),
             lambda: db.claim_next_task(bus_dir=bus),
             lambda: db.claim_next_task(bus_dir=bus, conn=borrowed),
@@ -4081,7 +4004,7 @@ def test_selector_based_probe_and_drain_stream_error_logging(bus, tmp_path, monk
     assert selector_events == ["enter", "register", "exit"]
 
     # _drain_stream logs selector errors at WARNING level and closes the selector + stdout.
-    instance = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True, notify=False))
+    instance = worker.HostCommandWorker(worker.WorkerConfig(bus_dir=bus, skip_shell_probe=True))
     drain_closed = []
 
     class FailingSelector:
@@ -4136,7 +4059,7 @@ def test_update_task_workspace_keys_validates_paths_and_worker_skips_corrupt_row
     with closing(db.connect_db(bus)) as conn:
         conn.execute("UPDATE tasks SET cwd = 'relative/corrupt' WHERE id = ?", (t_corrupt["id"],))
     instance = worker.HostCommandWorker(
-        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(allowed)], skip_shell_probe=True, notify=False)
+        worker.WorkerConfig(bus_dir=bus, allowed_roots=[str(allowed)], skip_shell_probe=True)
     )
     instance._sync_pending_workspace_keys()
     assert db.get_task(t_corrupt["id"], bus_dir=bus)["workspace_key"] is None
@@ -4213,7 +4136,7 @@ def test_prune_tasks_and_clone_snapshot_pin_logs_dir_fd(bus, tmp_path, monkeypat
     assert len(lstat_fds) == 2 and all(fd is not None for fd in lstat_fds)
     assert not log3.exists()
 
-    # _clone_snapshot checks logs via os.lstat("logs", dir_fd=parent) inside the pinned directory block.
+    # clone_sqlite_snapshot checks logs via os.lstat("logs", dir_fd=parent) inside the pinned directory block.
     source, dest = tmp_path / "snap-bus" / "bus.db", tmp_path / "snap.db"
     source.parent.mkdir()
     source.write_bytes(b"db")
@@ -4226,13 +4149,13 @@ def test_prune_tasks_and_clone_snapshot_pin_logs_dir_fd(bus, tmp_path, monkeypat
 
     monkeypatch.setattr(mcp_common, "_darwin_clonefileat", lambda: lambda *a: 0 if dest.write_bytes(b"db") else 0)
     monkeypatch.setattr(os, "lstat", spy_lstat)
-    assert db._clone_snapshot(source, dest) is True
+    assert mcp_common.clone_sqlite_snapshot(source, dest, verify_subdirs=("logs",)) is True
     assert len(seen_lstat_dir_fds) == 1 and seen_lstat_dir_fds[0] is not None
     dest.unlink()
 
     (source.parent / "logs").symlink_to(outside_logs)
     with pytest.raises(OSError, match="symlinked logs directory"):
-        db._clone_snapshot(source, dest)
+        mcp_common.clone_sqlite_snapshot(source, dest, verify_subdirs=("logs",))
     assert len(seen_lstat_dir_fds) == 2 and seen_lstat_dir_fds[1] is not None
 
 
@@ -4259,7 +4182,6 @@ def test_worker_shutdown_grace_period_cancels_inflight_tasks(bus, tmp_path, capl
         allowed_roots=[str(tmp_path)],
         poll_interval=0.05,
         skip_shell_probe=True,
-        notify=False,
         shutdown_grace_seconds=0.25,
     )
     instance = worker.HostCommandWorker(cfg)

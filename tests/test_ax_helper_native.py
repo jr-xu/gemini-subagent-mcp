@@ -167,8 +167,7 @@ def test_dispatch_flags_before_ax(swift_helper):
             [swift_helper, command, "--fresh-conversation", "--invalid"], capture_output=True, text=True, timeout=5
         )
         assert result.returncode == 2
-        invalid = "--invalid" if command == "dispatch" else "--fresh-conversation"
-        assert json.loads(result.stdout)["error"] == f"无效参数 {invalid}"
+        assert json.loads(result.stdout)["error"] == "无效参数 --fresh-conversation"
 
 
 @MACOS
@@ -1165,7 +1164,7 @@ def test_helper_env_and_wrappers(fake_helper, monkeypatch, tmp_path):
     assert ax_client.stop_conversation("id")[1]["args"] == ["stop-conv", "--conv-id", "id"]
 
 
-def test_helper_binary_error(tmp_path):
+def test_helper_binary_error():
     info = dict(exists=True, executable=True, quarantined=False, arch_ok=True, stale=False)
     assert ax_client.helper_binary_error(info) is None
     assert ax_client.helper_binary_error(dict(info, exists=False)) == "helper_missing_or_not_executable"
@@ -1176,13 +1175,31 @@ def test_helper_binary_error(tmp_path):
     assert ax_client.helper_binary_error(script, external=True) is None
     for external in (False, True):
         assert ax_client.helper_binary_error(dict(script, quarantined=True), external=external) == "helper_quarantined"
-    binary = tmp_path / "helper"
-    binary.touch(mode=0o600)
-    del info["executable"]
-    info["helper_bin"] = str(binary)
-    assert ax_client.helper_binary_error(info, external=True) == "helper_missing_or_not_executable"
-    binary.chmod(0o755)
-    assert ax_client.helper_binary_error(info) is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, 0),
+        (0, 0),
+        (11, 11),
+        (-2, -2),
+        ("0", 0),
+        ("14", 14),
+        (" -3 ", -3),
+        (True, None),
+        (False, None),
+        (0.0, None),
+        (0.5, None),
+        ("", None),
+        ("bad", None),
+        ("1.5", None),
+        (["bad"], None),
+        ({}, None),
+    ],
+)
+def test_parse_ax_check_code(raw, expected):
+    assert ax_client.parse_ax_check_code(raw) == expected
 
 
 def test_resolve_install_dir_and_empty_extra_env_safety(tmp_path, monkeypatch):

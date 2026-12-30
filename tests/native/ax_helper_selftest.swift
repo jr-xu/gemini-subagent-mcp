@@ -232,8 +232,7 @@ private func testSidebarSelection(_ check: Check) {
                                      consecutiveEmpty: &emptyCount, lastEmptyHasStop: &emptyStop) && emptyCount == 0,
           "F-05 populated frame after transient empty breaks and resets")
 
-    check(selectedConversationIDs([]) == nil, "F-35 empty items rejected by default")
-    check(selectedConversationIDs([], allowEmpty: true) == [], "F-35 empty items allowed when structurally confirmed")
+    check(selectedConversationIDs([]) == nil, "F-35 empty items rejected")
 }
 
 private func testSidebarSnapshots(_ check: Check) {
@@ -339,6 +338,38 @@ private func testContentScope(_ check: Check) {
     tree.onRead = { el, attr in el === split && attr == kAXChildrenAttribute ? .invalidUIElement : .success }
     check(contentPaneFingerprint(window) == nil, "V6-03 failed scope probe cannot fall back to window text")
     check(!folderSelectionCleared(window), "V6-05 incomplete chip scan cannot confirm removal")
+
+    // Single-pass isInTaskMode preserves windowDepth 15 for controls vs 20 for composer (depth 11 vs 16 in content).
+    tree.onRead = nil
+    func nest(_ leaf: AXUIElement, depth: Int) -> AXUIElement {
+        var cur = leaf
+        for _ in 0..<depth { cur = tree.node("AXGroup", [cur]) }
+        return cur
+    }
+    let deepFolder = nest(tree.node("AXButton", desc: "文件夹"), depth: 11) // depth 12 under content (> 11)
+    let deepComposer = nest(tree.node("AXTextArea", desc: "Assign a task"), depth: 11) // depth 12 under content (<= 16)
+    tree[content, kAXChildrenAttribute] = [deepFolder] as NSArray
+    tree[window, kAXChildrenAttribute] = [split] as NSArray
+    check(!isInTaskMode(window), "isInTaskMode respects control depth 15 (11 in content)")
+    tree[content, kAXChildrenAttribute] = [deepComposer] as NSArray
+    check(isInTaskMode(window), "isInTaskMode preserves composer depth 20 (16 in content)")
+    let chatModeBtn = tree.node("AXButton", id: "chat-input-mode-assign")
+    tree[chatModeBtn, kAXHelpAttribute] = "Switch to chat" as NSString
+    tree[content, kAXChildrenAttribute] = [chatModeBtn] as NSArray
+    check(isInTaskMode(window), "isInTaskMode detects switch-to-chat mode button")
+    let plainArea = tree.node("AXTextArea", desc: "Notes")
+    let preferredChatArea = tree.node("AXTextArea", desc: "Ask")
+    let preferredTaskArea = tree.node("AXTextArea", desc: "Assign a task")
+    tree[content, kAXChildrenAttribute] = [preferredChatArea, preferredTaskArea] as NSArray
+    check(!isInTaskMode(window), "isInTaskMode uses first preferred composer")
+    tree[content, kAXChildrenAttribute] = [plainArea, preferredTaskArea] as NSArray
+    check(isInTaskMode(window), "isInTaskMode skips non-preferred AXTextArea to match preferred composer")
+    let windowTaskComposer = tree.node("AXTextArea", desc: "Assign a task")
+    tree[content, kAXChildrenAttribute] = [plainArea] as NSArray
+    tree[window, kAXChildrenAttribute] = [split, windowTaskComposer] as NSArray
+    check(!isInTaskMode(window), "isInTaskMode does not fall back to window when content has fallback AXTextArea")
+    tree[content, kAXChildrenAttribute] = [tree.node("AXStaticText", desc: "empty")] as NSArray
+    check(isInTaskMode(window), "isInTaskMode preserves window composer fallback when content has no AXTextArea")
 }
 
 private func testFolderMenuPress(_ check: Check) {
@@ -1004,6 +1035,28 @@ private func testSubmission(_ check: Check) {
         )
         check(sent.ok && sent.error == nil && sendPresses == 1,
               "F-04 passing prePressCheck allows sendBtn press")
+
+        // Case 5: convId != nil skips prePressCheck and preserves distinct error message on drift.
+        var prePressCalledForConv = false
+        let convDrift = inputAndSendPromptBackground(
+            tree.app, composer: composer, prompt: "hello", convId: "sidebar.conversation.prior",
+            skipPostWait: true
+        ) { _ in
+            prePressCalledForConv = true
+            return false
+        }
+        check(!convDrift.ok && convDrift.error == "目标会话或发送状态已变化，取消发送" && !prePressCalledForConv && sendPresses == 1,
+              "convId pre-press drift reports distinct error without invoking prePressCheck")
+        tree[priorRow, kAXSelectedAttribute] = true as NSNumber
+        let convSent = inputAndSendPromptBackground(
+            tree.app, composer: composer, prompt: "hello", convId: "sidebar.conversation.prior",
+            skipPostWait: true
+        ) { _ in
+            prePressCalledForConv = true
+            return false
+        }
+        check(convSent.ok && !prePressCalledForConv && sendPresses == 2,
+              "convId send succeeds without invoking prePressCheck")
     }
 }
 

@@ -1,6 +1,7 @@
 """Shared test isolation, including host-only installations."""
 
 import os
+import sys
 import time
 from contextlib import closing
 
@@ -67,3 +68,21 @@ def quarantine(path, *, task_id="task_1_deadbeef", pgid=12345, reason="orphan"):
             (str(path), task_id, pgid, db.utc_now_iso(), reason),
         )
     return bus
+
+
+def list_pool_entries(mount_dir=None, state_dir=None):
+    from gemini_subagent.mcp_common import same_workspace
+    from gemini_subagent.subagent import db
+
+    mount_dir = db._absolute(mount_dir, "mount_dir") if mount_dir is not None else None
+    darwin_filter = sys.platform == "darwin" and mount_dir is not None
+    params = () if mount_dir is None or darwin_filter else (mount_dir,)
+    where = "WHERE mount_dir=?" if params else ""
+    if db._regular_info(db.get_db_path(state_dir)) is None:
+        return []
+    with closing(db.connect_db(state_dir)) as conn:
+        return [
+            dict(row)
+            for row in conn.execute(f"SELECT * FROM conv_pool {where} ORDER BY updated_at DESC, rowid DESC", params)
+            if not darwin_filter or same_workspace(row["mount_dir"], mount_dir)
+        ]

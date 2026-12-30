@@ -231,16 +231,6 @@ def parse_allowed_roots_checked(raw: Any) -> tuple[list[str], bool]:
     return [], False
 
 
-def _parse_allowed_roots(raw: object) -> tuple[list[str], bool]:
-    """Preserve the legacy malformed-configuration flag."""
-    roots, valid = parse_allowed_roots_checked(raw)
-    return roots, not valid
-
-
-def parse_allowed_roots(raw: object) -> list[str]:
-    return parse_allowed_roots_checked(raw)[0]
-
-
 def _deepest_parent(target: str, paths: Iterable[str]) -> str | None:
     # Inputs are canonical. Firmlinks can add components to the parent's spelling.
     matches = ((len(tail.parts), path) for path in paths if (tail := relative_to_parent(target, path)) is not None)

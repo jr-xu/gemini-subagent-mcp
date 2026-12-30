@@ -92,7 +92,7 @@ LAYERS = {
     "northbound": """state_dir state_dir_mode db_ok schema_ready db_error helper_bin
         helper_exists helper_executable helper_arch_ok helper_quarantined helper_stale bundle_path bundle_ok
         daemon_alive daemon_pid heartbeat_age_seconds version_compatible ax_latency_median_sec ax_slow_warning
-        allow_fresh_conversation allow_unrestricted_roots
+        allow_unrestricted_roots
         plist_path plist_exists plist_drift mcp_tools mcp_tools_bytes pool""",
     "gemini_app": """installed version running ax_trusted active_user_alias backup_warning_suppressed screen_locked password_required
         display_asleep main_window_ready sidebar_ready ui_warning connected_folders ax_check_source ax_check_at ax_check_error""",
@@ -122,7 +122,7 @@ def test_doctor_missing_no_writes_and_schema(tmp_path, monkeypatch, capsys):
         assert 0 < report[layer]["mcp_tools_bytes"] <= limit
     assert "dispatch_subagent" in report["northbound"]["mcp_tools"]
     assert "run_host_command" in report["southbound_host"]["mcp_tools"]
-    assert report["northbound"]["pool"] == {"idle": 0, "available": 0, "reserved": 0, "busy": 0, "unhealthy": 0}
+    assert report["northbound"]["pool"] == {"idle": 0, "busy": 0, "unhealthy": 0}
     assert report["gemini_app"]["backup_warning_suppressed"] is None
 
 
@@ -198,7 +198,6 @@ def test_doctor_healthy_only_hints_no_writes(tmp_path, healthy, monkeypatch, cap
     report = doctor(capsys, "--strict")
     assert report["ready"] and report["ok"] and not report["issues"]
     assert report["northbound"]["state_dir_mode"] == "0o700"
-    assert report["northbound"]["allow_fresh_conversation"] is True
     assert report["northbound"]["ax_slow_warning"]
     assert report["gemini_app"]["active_user_alias"] == "fake"
     assert report["allowlist_intersection"]["effective_dispatch_roots"] == [str(healthy)]
@@ -251,9 +250,8 @@ def test_doctor_rejects_fresh_pre_boot_heartbeats(healthy, monkeypatch, capsys):
     assert "Host worker offline" in report["issues"]
 
 
-@pytest.mark.parametrize("key", ["heartbeat_at", "last_heartbeat_at", "last_heartbeat", "heartbeat"])
-def test_boot_clock_tolerance(key):
-    state = {key: "1970-01-01T00:01:00Z"}
+def test_boot_clock_tolerance():
+    state = {"heartbeat_at": "1970-01-01T00:01:00Z"}
     now = datetime.fromtimestamp(60, UTC)
     assert mcp_common.compute_service_liveness(state, check_boot=False, now_utc=now)[0]
     assert mcp_common.compute_service_liveness(state, boot_epoch=65, now_utc=now)[0]
@@ -526,7 +524,7 @@ def test_doctor_live_wal_sees_only_commits(tmp_path, healthy, capsys):
         south.commit()
         before = snapshot(tmp_path)
         report = doctor(capsys, "--strict", code=1)
-        assert report["northbound"]["pool"] == {"idle": 1, "available": 1, "reserved": 0, "busy": 0, "unhealthy": 0}
+        assert report["northbound"]["pool"] == {"idle": 1, "busy": 0, "unhealthy": 0}
         assert report["southbound_host"]["quarantined_workspaces"][0]["workspace_key"] == str(healthy)
         assert not report["security"]["dual_allowlist_ok"]
         assert snapshot(tmp_path) == before
@@ -543,14 +541,14 @@ def test_doctor_counts_only_reusable_idle_slots(tmp_path, healthy, capsys):
     db.release_pool_entry("target", task_id="sub_4")
     assert db.lease_pool_entry("active", "sub_5", mount)
     db.release_pool_entry("active", task_id="sub_5")
-    db.enqueue_subagent_task("follow up", mount, target_conv_id="target")
+    db.enqueue_subagent_task("follow up", mount, conv_id="target")
     running, _ = db.enqueue_subagent_task("run", mount)
     with closing(db.connect_db()) as conn:
         conn.execute("UPDATE subagent_tasks SET status='running', conv_id='active' WHERE id=?", (running["id"],))
         conn.commit()
     before = snapshot(tmp_path)
     report = doctor(capsys, "--strict")
-    assert report["northbound"]["pool"] == {"idle": 3, "available": 1, "reserved": 0, "busy": 1, "unhealthy": 1}
+    assert report["northbound"]["pool"] == {"idle": 3, "busy": 1, "unhealthy": 1}
     assert not any("pool" in h.lower() for h in report["hints"])
     assert snapshot(tmp_path) == before
 
@@ -595,7 +593,7 @@ def test_doctor_does_not_migrate_old_schema(tmp_path, capsys):
     report = doctor(capsys, "--strict", "--role", "subagent", code=1)
     assert not report["northbound"]["schema_ready"]
     assert report["northbound"]["db_ok"]
-    assert report["northbound"]["pool"] == {"idle": 1, "available": 1, "reserved": 0, "busy": 0, "unhealthy": 0}
+    assert report["northbound"]["pool"] == {"idle": 1, "busy": 0, "unhealthy": 0}
     assert snapshot(tmp_path) == before
 
 
@@ -847,6 +845,7 @@ def test_launcher_identity_recovery_and_cache_links(tmp_path, monkeypatch, capsy
     command = ["install-service", "--no-load"]
     directory = cli._effective_install_dir()
     directory.mkdir(parents=True)
+    (directory / ax_client.INSTALL_MARKER_NAME).touch()
     identity = directory / "gemini-subagent-launcher.identity"
     stamp = identity.with_suffix(".sha256")
     bundle = directory / "GeminiSubagent.app"
@@ -920,16 +919,18 @@ def test_install_service_rejects_unsafe_dir(tmp_path, kind, monkeypatch):
     assert snapshot(tmp_path) == before
 
 
-def test_install_service_accepts_legacy_build_artifacts(tmp_path, monkeypatch):
+def test_install_service_rejects_unmarked_dir_with_build_artifacts(tmp_path, monkeypatch):
     target = tmp_path / "legacy"
     (target / "GeminiSubagent.app").mkdir(parents=True)
     for name in ("gemini-ax-helper", "gemini-ax-helper.sha256", ".gemini-ax-helper.build.lock", "gemini-subagent-launcher.sha256"):
         (target / name).touch()
     monkeypatch.setenv("GEMINI_SUBAGENT_INSTALL_DIR", str(target))
-    monkeypatch.setattr(cli, "_build_launcher", lambda *args, **kw: None)
-    monkeypatch.setattr(ax_client, "ensure_helper_binary", lambda **kw: None)
-    assert cli.main(["install-service", "--no-load"]) == 0
-    assert (target / ".gemini-subagent-install").is_file()
+    monkeypatch.setattr(cli, "_build_launcher", forbidden)
+    monkeypatch.setattr(ax_client, "ensure_helper_binary", forbidden)
+    before = snapshot(tmp_path)
+    assert cli.main(["install-service", "--no-load"]) == 1
+    assert not (target / ".gemini-subagent-install").exists()
+    assert snapshot(tmp_path) == before
 
 
 @pytest.mark.parametrize("flags", [[], ["--dry-run"]])
@@ -960,7 +961,9 @@ def test_install_dry_run_rejects_unsafe_directory(tmp_path, monkeypatch, relativ
 def test_install_dry_run_validates_signing_identity(tmp_path, capsys, identity):
     flags = []
     if identity is None:
-        cli._write(cli._effective_install_dir() / "gemini-subagent-launcher.identity", b"Local\nextra")
+        install_dir = cli._effective_install_dir()
+        cli._write(install_dir / ax_client.INSTALL_MARKER_NAME, b"")
+        cli._write(install_dir / "gemini-subagent-launcher.identity", b"Local\nextra")
     else:
         flags = ["--codesign-identity", identity]
     before = snapshot(tmp_path)
@@ -1007,7 +1010,7 @@ args = [
 [projects."/work"]
 trust_level = "trusted"
 """,
-        "claude": b'{"projects": {}, "mcpServers":{"gemini-app":{"command":"old"}}}',
+        "claude": b'{"projects": {}, "mcpServers":{"other":{"command":"old"}}}',
         "cursor": b'{"mcpServers":{"keep":{"command":"leave alone"}}}',
     }
     for agent, path in paths.items():
@@ -1020,9 +1023,9 @@ trust_level = "trusted"
     before = snapshot(tmp_path)
     assert cli.main([*args, "--dry-run"]) == 0
     assert before == snapshot(tmp_path)
-    assert "legacy gemini-app" in capsys.readouterr().err
+    assert not capsys.readouterr().err
     assert cli.main(args) == 0
-    assert "legacy gemini-app" in capsys.readouterr().err
+    assert not capsys.readouterr().err
     for agent, path in paths.items():
         assert Path(str(path) + ".bak").read_bytes() == old[agent]
         if agent == "codex":
@@ -1039,7 +1042,7 @@ trust_level = "trusted"
         if agent == "cursor":
             assert servers["keep"] == {"command": "leave alone"}
         if agent == "claude":
-            assert servers["gemini-app"] == {"command": "old"}
+            assert servers["other"] == {"command": "old"}
         entry = servers["gemini-subagent"]
         assert Path(entry["command"]) == Path(sys.executable).parent / "gemini-subagent-mcp"
         assert entry["args"] == expected_args
@@ -1111,7 +1114,7 @@ def test_setup_rejects_apfs_skill_aliases(tmp_path, agent, redirect, alias):
 def test_setup_all_validates_before_writes(tmp_path, capsys, problem):
     first = tmp_path / cli.CONFIGS["antigravity"]
     first.parent.mkdir(parents=True)
-    first.write_text('{"mcpServers":{"gemini-app":{}}}')
+    first.write_text('{"mcpServers":{"other":{}}}')
     first.with_suffix(".json.bak").write_text("old backup")
     codex = tmp_path / cli.CONFIGS["codex"]
     codex.parent.mkdir()
@@ -1132,7 +1135,7 @@ def test_setup_all_validates_before_writes(tmp_path, capsys, problem):
     before = snapshot(tmp_path)
     assert cli.main(["setup-agent", "--agent", "all"]) == 1
     result = capsys.readouterr()
-    assert not result.out and "legacy gemini-app" not in result.err
+    assert not result.out
     assert snapshot(tmp_path) == before
 
 
@@ -1387,7 +1390,7 @@ def test_vm_doctor(vm_config, ready, ok, monkeypatch, capsys):
     assert out == json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n"
     assert (report["ok"], report["ready"]) == (ok, ready)
     assert report["guest_doctor"]["gemini_app"]["connected_folders"] == [mount.host_path]
-    assert cli.main([*args, "--read-only", "--strict", "--json"]) == int(not ready)
+    assert cli.main([*args, "--strict", "--json"]) == int(not ready)
     assert json.loads(capsys.readouterr().out) == report
     assert cli.main(args) == int(not ok)
     text = capsys.readouterr().out
@@ -1707,19 +1710,6 @@ def test_refresh_unlock_and_build(tmp_path, monkeypatch, capsys):
     assert str(tmp_path / "built") in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(
-    ("command", "module"),
-    [
-        ("worker", "host.worker"),
-        ("daemon", "subagent.daemon"),
-        ("host-mcp", "host.mcp_server"),
-    ],
-)
-def test_entrypoints(command, module, monkeypatch):
-    monkeypatch.setattr(f"gemini_subagent.{module}.main", lambda: 17)
-    assert cli.main([command]) == 17
-
-
 @pytest.mark.parametrize("prefix", [[], ["--"]])
 @pytest.mark.parametrize("flags", [[], ["--vm"], ["--vm-config", "path with spaces.json"]])
 def test_subagent_mcp_forwarding(prefix, flags, monkeypatch):
@@ -1734,6 +1724,10 @@ def test_subagent_mcp_forwarding(prefix, flags, monkeypatch):
     "args",
     [
         ["doctor", "--role", "other"],
+        ["vm-doctor", "--read-only"],
+        ["worker"],
+        ["daemon"],
+        ["host-mcp"],
         ["prepare-pool", "--dir", "."],
         ["pool-status"],
         ["install-service", "--max-concurrent-tasks", "0"],
@@ -2236,12 +2230,11 @@ def test_pyproject_wheel_packaging_includes_skill_and_native_assets():
 @pytest.mark.parametrize("alive", [True, False])
 def test_doctor_plan_a_never_requires_idle_slots(healthy, capsys, alive):
     state = db.read_daemon_state()
-    state["allow_fresh_conversation"] = False
     if not alive:
         state["heartbeat_at"] = "2020-01-01T00:00:00Z"
     db.write_daemon_state(state)
     report = doctor(capsys)
-    assert report["northbound"]["allow_fresh_conversation"] is True
+    assert "allow_fresh_conversation" not in report["northbound"]
     assert not any("pool" in hint.lower() for hint in report["hints"])
 
 

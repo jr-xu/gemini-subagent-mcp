@@ -60,12 +60,7 @@ struct Options {
         case "stop-conv": required = ["--conv-id"]
         case "dispatch", "continue-conv":
             optional = ["--model", "--skip-post-wait"]
-            if cmd == "dispatch" {
-                required = ["--dir", "--prompt-file"]
-                optional.insert("--fresh-conversation")
-            } else {
-                required = ["--conv-id", "--dir", "--prompt-file"]
-            }
+            required = cmd == "dispatch" ? ["--dir", "--prompt-file"] : ["--conv-id", "--dir", "--prompt-file"]
         case "check", "dump": required = []
         #if AX_HELPER_SELF_TEST
         case "self-test-tool-confirmation": required = []
@@ -93,7 +88,6 @@ struct Options {
                 requireHostPrefixed = true
                 continue
             }
-            if flag == "--fresh-conversation" { continue } // Dispatch always starts a new chat.
             guard let value = rest.popFirst(), !value.hasPrefix("--"),
                   !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 invalidArgument("\(flag) 缺少值")
@@ -209,7 +203,7 @@ func conversationStatus(_ axApp: AXUIElement, item: SidebarConvItem, tools: Set<
     func snapshot() -> (JSONResult, [PendingCard]) {
         var out = JSONResult(ok: true, code: 0, gemini_running: true, conv_id: item.id,
                              conv_found: false, in_progress: false, needs_attention: false,
-                             sidebar_needs_attention: false, has_stop_button: false)
+                             sidebar_needs_attention: false)
         guard let (window, rows) = readSidebarWithRetry(axApp, read: {
             listSidebarConversations($0, matching: item.id)
         }) else { return (axScanFailure(out), []) }
@@ -221,7 +215,7 @@ func conversationStatus(_ axApp: AXUIElement, item: SidebarConvItem, tools: Set<
             }
             return (out, [])
         }
-        guard let selected = current.selected else { return (axScanFailure(out), []) }
+        let selected = current.selected
         guard let cards = selected ? pendingCards(in: window) : [],
               let hasStop = selected ? hasStopButton(window) : false,
               !axApiDisabled else { return (axScanFailure(out), []) }
@@ -229,15 +223,11 @@ func conversationStatus(_ axApp: AXUIElement, item: SidebarConvItem, tools: Set<
         let sidebarNeedsAttention = isSidebarItemNeedsAttention(current.desc)
         out.conv_found = true
         out.is_selected = selected
-        out.sidebar_busy = busy
-        out.sidebar_desc = current.desc
         out.sidebar_needs_attention = sidebarNeedsAttention
-        out.has_stop_button = hasStop
         out.in_progress = busy || hasStop
         out.needs_attention = sidebarNeedsAttention || !cards.isEmpty
         if cards.count == 1, let card = cards.first {
             out.pending_tool_confirmation = card.name
-            out.pending_tool_card_excerpt = card.excerpt
         }
         return (out, cards)
     }
@@ -287,9 +277,6 @@ func stopConversation(_ axApp: AXUIElement, item: SidebarConvItem) -> JSONResult
             return false
         }
         let busy = isSidebarItemBusy(current.desc)
-        result.sidebar_desc = current.desc
-        result.sidebar_busy = busy
-        result.has_stop_button = scan.match != nil
         result.in_progress = busy || scan.match != nil
         if let button = scan.match {
             idleSamples = 0
@@ -316,11 +303,8 @@ func sendPrompt(_ axApp: AXUIElement, options: Options, result: JSONResult) -> J
           hasStopButton(initial) == false, readyComposer(initial) != nil else {
         return axOperationFailure(out, 14, "目标会话未就绪或输入框已有草稿，取消切换模型和发送")
     }
-    let model = selectModelIfNeeded(axApp, targetModel: options.model)
-    out.model_changed = model.changed
-    guard model.ok else {
-        out.available_models = model.availableModels
-        return axOperationFailure(out, 14, model.error ?? "切换模型失败")
+    if let error = selectModelIfNeeded(axApp, targetModel: options.model) {
+        return axOperationFailure(out, 14, error)
     }
     guard let w = selectedWindow(axApp, convId: id), hasStopButton(w) == false,
           let composer = readyComposer(w) else { return axOperationFailure(out, 14, "目标会话或输入框状态已变化，取消发送") }
@@ -334,7 +318,7 @@ func sendPrompt(_ axApp: AXUIElement, options: Options, result: JSONResult) -> J
 func continueConversation(_ axApp: AXUIElement, item: SidebarConvItem, options: Options, mount: String) -> JSONResult {
     var result = JSONResult(ok: true, code: 0, mount_dir: mount, conv_id: item.id, conv_found: true,
                             in_progress: isSidebarItemBusy(item.desc), needs_attention: isSidebarItemNeedsAttention(item.desc),
-                            sidebar_busy: isSidebarItemBusy(item.desc), sidebar_desc: item.desc, continued: false)
+                            continued: false)
     if isSidebarItemBusyOrNeedsAttention(item.desc) { return result }
     let outcome = selectConversationDetailed(axApp, item: item)
     guard let w = outcome.window else {
@@ -344,7 +328,6 @@ func continueConversation(_ axApp: AXUIElement, item: SidebarConvItem, options: 
     }
     guard let hasStop = hasStopButton(w) else { return axScanFailure(result) }
     if hasStop {
-        result.has_stop_button = true
         result.in_progress = true
         return result
     }
@@ -565,13 +548,8 @@ private func runMountedFreshConversation(_ axApp: AXUIElement, options: Options,
         return axOperationFailure(result, 12, "未能确认新对话已切换到任务模式（\(reason)）")
     }
     if let error = mountConnectedFolder(axApp, mount: mount, roots: authorizedRoots) { return axOperationFailure(result, 13, error) }
-    if !options.model.isEmpty {
-        let model = selectModelIfNeeded(axApp, targetModel: options.model)
-        result.model_changed = model.changed
-        guard model.ok else {
-            result.available_models = model.availableModels
-            return axOperationFailure(result, 14, model.error ?? "模型切换失败")
-        }
+    if !options.model.isEmpty, let error = selectModelIfNeeded(axApp, targetModel: options.model) {
+        return axOperationFailure(result, 14, error)
     }
 
     // Menu actions can replace the entire pane. Allow a brief UI settle, then write only to the verified composer.

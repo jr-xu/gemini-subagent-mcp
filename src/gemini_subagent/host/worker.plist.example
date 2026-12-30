@@ -10,9 +10,6 @@
         <string>__WORKER_BIN__</string>
     </array>
 
-    <key>WorkingDirectory</key>
-    <string>__PROJECT_DIR__</string>
-
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
@@ -27,10 +24,6 @@
         <string>120</string>
         <key>GEMINI_BUS_QUEUE_TTL</key>
         <string>300</string>
-        <key>GEMINI_BUS_NOTIFY</key>
-        <string>1</string>
-        <key>GEMINI_BUS_NOTIFY_MIN_SECONDS</key>
-        <string>25</string>
     </dict>
 
     <key>RunAtLoad</key>

@@ -8,20 +8,16 @@ struct SidebarConvItem {
     var id: String
     var desc: String
     var element: AXUIElement
-    var selected: Bool? = nil
-}
-
-func findSplitGroupChildren(_ mw: AXUIElement) -> [AXUIElement] {
-    guard let split = searchOutsideOutline(mw, maxDepth: 4, matches: { _, role in role == "AXSplitGroup" }).match else {
-        return []
-    }
-    return axChildren(split)
+    var selected: Bool = false
 }
 
 func findSplitGroupPanes(_ mw: AXUIElement) -> [AXUIElement] {
     // AXSplitGroup 子节点为 [Sidebar AXGroup, AXSplitter, Content AXGroup]；
     // 过滤掉 AXSplitter，避免把分割线误当成内容区容器（否则 ?? mw 兜底不生效且 stop_button 检测恒为 false）。
-    return findSplitGroupChildren(mw).filter { axString($0, kAXRoleAttribute) != "AXSplitter" }
+    guard let split = searchOutsideOutline(mw, maxDepth: 4, matches: { _, role in role == "AXSplitGroup" }).match else {
+        return []
+    }
+    return axChildren(split).filter { axString($0, kAXRoleAttribute) != "AXSplitter" }
 }
 
 private func isSidebarMarker(_ el: AXUIElement) -> Bool {
@@ -33,14 +29,17 @@ func isSinglePaneContent(sidebarMatchFound: Bool, scanTruncated: Bool) -> Bool {
     return !sidebarMatchFound && !scanTruncated
 }
 
-func findSidebarContainer(_ mw: AXUIElement) -> AXUIElement? {
-    let panes = findSplitGroupPanes(mw)
+private func sidebarContainer(from panes: [AXUIElement]) -> AXUIElement? {
     if panes.count >= 2 { return panes[0] }
     if let first = panes.first,
        axSearch(first, maxDepth: 4, pred: isSidebarMarker).match != nil {
         return first
     }
     return nil
+}
+
+func findSidebarContainer(_ mw: AXUIElement) -> AXUIElement? {
+    return sidebarContainer(from: findSplitGroupPanes(mw))
 }
 
 func findContentContainer(_ mw: AXUIElement) -> AXUIElement? {
@@ -71,13 +70,13 @@ func sidebarScanRoots(visibleRows: [AXUIElement]?, fallback: (root: AXUIElement,
     return ([fallback.root], fallback.depth)
 }
 
-private func sidebarScanRoots(_ mw: AXUIElement) -> (roots: [AXUIElement], depth: Int)? {
+private func sidebarScanRoots(_ mw: AXUIElement, scope: (root: AXUIElement, depth: Int)? = nil) -> (roots: [AXUIElement], depth: Int)? {
     let failures = axReadFailures
-    let scope = sidebarScope(mw)
+    let resolvedScope = scope ?? sidebarScope(mw)
     guard !axApiDisabled, failures == axReadFailures else { return nil }
     // Stop at the outline before AXChildren snapshots its virtualized, off-screen rows.
     var outline: AXUIElement?
-    let truncated = walkAX(scope.root, maxDepth: scope.depth) { node, _ in
+    let truncated = walkAX(resolvedScope.root, maxDepth: resolvedScope.depth) { node, _ in
         let role = axString(node, kAXRoleAttribute)
         guard failures == axReadFailures else { return .stop }
         if role == "AXOutline" {
@@ -88,7 +87,7 @@ private func sidebarScanRoots(_ mw: AXUIElement) -> (roots: [AXUIElement], depth
     }
     guard !truncated else { return nil }
     let visibleRows = outline.flatMap { axAttr($0, kAXVisibleRowsAttribute) as? [AXUIElement] }
-    return sidebarScanRoots(visibleRows: visibleRows, fallback: scope,
+    return sidebarScanRoots(visibleRows: visibleRows, fallback: resolvedScope,
                             readFailed: failures != axReadFailures, apiDisabled: axApiDisabled)
 }
 
@@ -128,11 +127,9 @@ func listSidebarConversations(_ mw: AXUIElement, matching convId: String? = nil)
     }
 }
 
-func selectedConversationIDs(_ items: [SidebarConvItem], allowEmpty: Bool = false) -> Set<String>? {
-    guard allowEmpty || !items.isEmpty else { return nil }
-    let failures = axReadFailures
-    let selected = Set(items.filter { $0.selected ?? isSelected($0) }.map(\.id))
-    return axApiDisabled || failures != axReadFailures ? nil : selected
+func selectedConversationIDs(_ items: [SidebarConvItem]) -> Set<String>? {
+    guard !items.isEmpty, !axApiDisabled else { return nil }
+    return Set(items.filter(\.selected).map(\.id))
 }
 
 func findSidebarConversationById(_ mw: AXUIElement, convId: String) -> SidebarConvItem? {
@@ -145,7 +142,11 @@ enum SidebarVisibility { case visible, collapsed, unreadable }
 func sidebarVisibility(_ mw: AXUIElement) -> SidebarVisibility {
     return withAXFailureTracking {
         let failures = axReadFailures
-        guard let (roots, depth) = sidebarScanRoots(mw) else { return .unreadable }
+        let panes = findSplitGroupPanes(mw)
+        let sidebar = sidebarContainer(from: panes)
+        guard !axApiDisabled, failures == axReadFailures else { return .unreadable }
+        let scope = sidebar.map { ($0, 12) } ?? (mw, 16)
+        guard let (roots, depth) = sidebarScanRoots(mw, scope: scope) else { return .unreadable }
         for root in roots {
             let row = searchOutsideOutline(root, maxDepth: depth) { el, role in
                 role == "AXButton" && axString(el, kAXIdentifierAttribute).hasPrefix("sidebar.conversation.")
@@ -153,13 +154,12 @@ func sidebarVisibility(_ mw: AXUIElement) -> SidebarVisibility {
             if row.truncated { return .unreadable }
             if row.match != nil { return .visible }
         }
-        let sidebar = findSidebarContainer(mw)
         let outline = searchOutsideOutline(sidebar ?? mw, maxDepth: sidebar == nil ? 14 : 10) { el, role in
             role == "AXOutline" && (axFrame(el).map { $0.width > 1 } ?? true)
         }
         guard !outline.truncated, failures == axReadFailures else { return .unreadable }
         if outline.match != nil { return .visible }
-        if let sidebar, findSplitGroupPanes(mw).count >= 2, axFrame(sidebar).map({ $0.width > 1 }) ?? true {
+        if let sidebar, panes.count >= 2, axFrame(sidebar).map({ $0.width > 1 }) ?? true {
             let area = searchOutsideOutline(sidebar, maxDepth: 8) { _, role in role == "AXScrollArea" }
             guard !area.truncated, failures == axReadFailures else { return .unreadable }
             if area.match != nil { return .visible }
@@ -329,15 +329,10 @@ func isElementOrRowSelected(_ btn: AXUIElement, rowSelected: Bool? = nil) -> (bt
     return (btnSel, valSel, rowSel)
 }
 
-func isSelected(_ item: SidebarConvItem) -> Bool {
-    let state = isElementOrRowSelected(item.element)
-    return state.btnSelected || state.btnValueSelected || state.parentRowSelected
-}
-
 func selectedWindow(_ axApp: AXUIElement, convId: String) -> AXUIElement? {
     guard let w = getMainWindow(axApp),
           let current = findSidebarConversationById(w, convId: convId),
-          current.selected ?? isSelected(current) else { return nil }
+          current.selected else { return nil }
     return w
 }
 
@@ -387,7 +382,7 @@ func contentPaneFingerprint(_ mw: AXUIElement, matching before: ContentPaneFinge
 }
 
 func hasDifferentSelectedConversation(_ items: [SidebarConvItem], expectedConvId: String) -> Bool {
-    return items.contains { $0.id != expectedConvId && ($0.selected ?? isSelected($0)) }
+    return items.contains { $0.id != expectedConvId && $0.selected }
 }
 
 private func hasDifferentSelectedConversation(_ axApp: AXUIElement, expectedConvId: String) -> Bool {
@@ -436,8 +431,7 @@ func selectConversationDetailed(_ axApp: AXUIElement, item: SidebarConvItem, rea
 
     // Scrolling can recycle item.element. Read selection inline from a fresh row.
     guard let initial = readSidebarWithRetry(axApp, read: { window -> Bool? in
-        guard let current = findSidebarConversationById(window, convId: item.id) else { return nil }
-        return current.selected ?? isSelected(current)
+        findSidebarConversationById(window, convId: item.id)?.selected
     }) else { return failed("selection_unreadable") }
     if !initial.state {
         let beforeWindow = initial.window
@@ -458,7 +452,7 @@ func selectConversationDetailed(_ axApp: AXUIElement, item: SidebarConvItem, rea
         if isRetryableStaleSidebarPressError(press) && !axApiDisabled {
             usleep(80_000)
             if let wNow = getMainWindow(axApp), let fresh = findSidebarConversationById(wNow, convId: item.id) {
-                press = (fresh.selected ?? isSelected(fresh)) ? .success : axPress(fresh.element)
+                press = fresh.selected ? .success : axPress(fresh.element)
             }
         }
         guard isToleratedSidebarPressError(press) else { return failed("ax_press_failed:\(press.rawValue)") }
@@ -1064,20 +1058,20 @@ func modelSelectionPreflight(currentModel: String?, targetModel: String) -> Mode
 func selectModelIfNeeded(
     _ axApp: AXUIElement,
     targetModel: String
-) -> (ok: Bool, changed: Bool, availableModels: [String], error: String?) {
+) -> String? {
     let target = targetModel.trimmingCharacters(in: .whitespacesAndNewlines)
     let startModel: String
     let currentModel = target.isEmpty ? nil : readCurrentModelName(axApp)
     switch modelSelectionPreflight(currentModel: currentModel, targetModel: target) {
     case .keepCurrent:
-        return (true, false, [], nil)
+        return nil
     case .unreadable:
-        return (false, false, [], "无法读取当前模型选择器")
+        return "无法读取当前模型选择器"
     case .cycleFrom(let current):
         startModel = current
     }
     guard let nextItem = findNextModelMenuItem(axApp) else {
-        return (false, false, [], "未在 Gemini 菜单栏找到「下一个模型 / Next Model」菜单项")
+        return "未在 Gemini 菜单栏找到「下一个模型 / Next Model」菜单项"
     }
     var available = [startModel]
     var seen = Set(available)
@@ -1089,7 +1083,7 @@ func selectModelIfNeeded(
         guard seen.insert(nxt).inserted else { break }
         available.append(nxt)
         if modelMatches(nxt, target: target) {
-            return (true, true, available, nil)
+            return nil
         }
     }
     // A stalled press can still leave the selector on an intermediate model.
@@ -1103,7 +1097,7 @@ func selectModelIfNeeded(
         }
     }
     let avail = available.joined(separator: ", ")
-    return (false, cur != startModel, available, "当前模式/账号无法切换到模型「\(target)」，当前可切换模型：\(avail)")
+    return "当前模式/账号无法切换到模型「\(target)」，当前可切换模型：\(avail)"
 }
 
 // The menu runs a nested event loop, so the initial AXPress must not block item selection.
@@ -1338,8 +1332,6 @@ func dismissBackupLimitCardIfPresent(_ axApp: AXUIElement, waitTimeoutSec: Doubl
                   let w = targetWindow(),
                   let freshBtn = findBackupLimitContinueButton(w).match,
                   CFEqual(freshBtn, btn),
-                  isContinueActionButton(btn),
-                  belongsToBackupLimitCard(btn),
                   targetWindow() != nil else { return false }
             return true
         },
@@ -1482,39 +1474,31 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, composer ta: AXUIElement
         return waitUntil(timeoutSec: timeout, intervalMs: 100) { currentSubmission() == .submitted }
     }
 
+    let prePressFailures = axReadFailures
+    let freshWin: AXUIElement?
     if let id = convId {
-        let prePressFailures = axReadFailures
-        guard let selWin = selectedWindow(axApp, convId: id),
-              let freshTa = findComposerTextArea(selWin), CFEqual(ta, freshTa),
-              hasStopButton(selWin) == false,
-              let freshSend = findSendButton(selWin), CFEqual(sendBtn, freshSend),
-              axBool(freshSend, kAXEnabledAttribute) == true,
-              !axApiDisabled, prePressFailures == axReadFailures else {
-            clearDraftIfUnchanged()
-            return (false, "目标会话或发送状态已变化，取消发送")
-        }
+        freshWin = selectedWindow(axApp, convId: id)
     } else {
-        let prePressFailures = axReadFailures
-        let freshWin = getMainWindow(axApp)
-        let freshTa = freshWin.flatMap(findComposerTextArea)
-        let freshStop = freshWin.flatMap(hasStopButton)
-        let freshSend = freshWin.flatMap(findSendButton)
-        let sendEnabled = freshSend.flatMap { axBool($0, kAXEnabledAttribute) }
-        guard let freshWin,
-              isFreshPrePressStateValid(
-                  sameComposer: freshTa.map { CFEqual(ta, $0) } == true,
-                  hasStop: freshStop,
-                  sameSendButton: freshSend.map { CFEqual(sendBtn, $0) } == true,
-                  sendEnabled: sendEnabled,
-                  readFailed: prePressFailures != axReadFailures,
-                  apiDisabled: axApiDisabled
-              ),
-              prePressCheck?(freshWin) ?? true,
-              !axApiDisabled,
-              prePressFailures == axReadFailures else {
-            clearDraftIfUnchanged()
-            return (false, "新对话发送前状态已变化，取消发送")
-        }
+        freshWin = getMainWindow(axApp)
+    }
+    let freshTa = freshWin.flatMap(findComposerTextArea)
+    let freshStop = freshWin.flatMap(hasStopButton)
+    let freshSend = freshWin.flatMap(findSendButton)
+    let sendEnabled = freshSend.flatMap { axBool($0, kAXEnabledAttribute) }
+    guard let freshWin,
+          isFreshPrePressStateValid(
+              sameComposer: freshTa.map { CFEqual(ta, $0) } == true,
+              hasStop: freshStop,
+              sameSendButton: freshSend.map { CFEqual(sendBtn, $0) } == true,
+              sendEnabled: sendEnabled,
+              readFailed: prePressFailures != axReadFailures,
+              apiDisabled: axApiDisabled
+          ),
+          convId != nil || (prePressCheck?(freshWin) ?? true),
+          !axApiDisabled,
+          prePressFailures == axReadFailures else {
+        clearDraftIfUnchanged()
+        return (false, convId != nil ? "目标会话或发送状态已变化，取消发送" : "新对话发送前状态已变化，取消发送")
     }
     // SwiftUI may have submitted despite the AX error. Verify without pressing again.
     let pressErr = axPress(sendBtn)

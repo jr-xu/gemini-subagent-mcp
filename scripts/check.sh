@@ -98,10 +98,7 @@ with zipfile.ZipFile(wheels[0]) as zf:
     names = set(zf.namelist())
 required = {
     "gemini_subagent/skills/gemini-subagent/SKILL.md",
-    "gemini_subagent/subagent/native/ax_confirm.swift",
-    "gemini_subagent/subagent/native/ax_core.swift",
-    "gemini_subagent/subagent/native/ax_helper.swift",
-    "gemini_subagent/subagent/native/ax_ui.swift",
+    *(path.removeprefix("src/") for path in sys.argv[2:]),
     "gemini_subagent/subagent/native/launcher.c",
     "gemini_subagent/subagent/daemon.plist.example",
     "gemini_subagent/host/worker.plist.example",
@@ -109,7 +106,7 @@ required = {
 missing = sorted(required - names)
 assert not missing, f"Wheel missing required assets: {missing}"
 print(f"Verified wheel {wheels[0]} ({len(names)} entries)")
-' "$TMPDIR_WORK/dist"
+' "$TMPDIR_WORK/dist" "${HELPER_SWIFT_SOURCES[@]}"
 else
     step "7/7 Wheel build skipped (--skip-wheel)"
 fi

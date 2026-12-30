@@ -357,13 +357,13 @@ async def test_preflight_uses_host_readonly_busy_budget(session, project, monkey
     monkeypatch.setenv("SUBAGENT_MCP_DB_BUSY_TIMEOUT_MS", "375")
     observed = []
 
-    def busy_snapshot():
-        observed.append(host_db._current_readonly_busy_timeout_ms())
+    def busy_snapshot(*, raise_on_busy=False, raise_on_missing=False):
+        observed.append((host_db._current_readonly_busy_timeout_ms(), raise_on_busy, raise_on_missing))
         raise sqlite3.OperationalError("database is busy")
 
-    monkeypatch.setattr(host_db, "inspect_db_readonly", busy_snapshot)
+    monkeypatch.setattr(host_db, "list_quarantined_workspaces_readonly", busy_snapshot)
     assert (await dispatch(session, project, "db_busy"))["retryable"]
-    assert observed == [375]
+    assert observed == [(375, True, True)]
     assert not db.get_db_path().exists()
 
 
@@ -577,7 +577,7 @@ async def test_wait_budget_and_busy_settings(project, monkeypatch):
         assert (
             mcp_server._default_wait_seconds(),
             mcp_server._max_wait_seconds(),
-            mcp_server._mcp_db_busy_timeout_ms(),
+            mcp_common.mcp_db_busy_timeout_ms("SUBAGENT_MCP_DB_BUSY_TIMEOUT_MS"),
         ) == expected
 
 
@@ -914,9 +914,9 @@ async def test_health_intersection_pool_and_approvals(session, project, monkeypa
     host_db.write_host_state({**host_db.read_host_state(), "degraded": True})
     health = await call(session, "get_subagent_health", {"cwd": str(project)})
     assert health["daemon_alive"] and health["daemon_pid"] == 123 and health["active_tasks"] == 1
-    assert health["db_ok"] and "db_error" not in health
-    assert health["pool"] == {"idle": 2, "available": 2, "reserved": 0, "busy": 1, "unhealthy": 0}
-    assert health["mount_pool"] == {"idle": 1, "available": 1, "reserved": 0, "busy": 1, "unhealthy": 0}
+    assert health["db_ok"] and "db_error" not in health and "allow_fresh_conversation" not in health
+    assert health["pool"] == {"idle": 2, "busy": 1, "unhealthy": 0}
+    assert health["mount_pool"] == {"idle": 1, "busy": 1, "unhealthy": 0}
     assert health["ax"]["ok"] and health["ax"]["trusted"] and health["ax"]["gemini_running"]
     assert health["ax"]["source"] == "daemon_state"
     assert health["dispatch_allowed"] and health["approval_policy"] == {
@@ -1005,13 +1005,9 @@ async def test_health_followup_leases(session, project, pending):
     assert db.lease_pool_entry("target", "old", str(project.parent))
     assert db.release_pool_entry("target", task_id="old")
     if pending:
-        db.enqueue_subagent_task("queued", str(project), mode="followup", target_conv_id="target")
+        db.enqueue_subagent_task("queued", str(project), mode="followup", conv_id="target")
     health = await call(session, "get_subagent_health", {"cwd": str(project)})
-    assert (
-        health["pool"]
-        == health["mount_pool"]
-        == {"idle": 1, "available": int(not pending), "reserved": 0, "busy": 0, "unhealthy": 0}
-    )
+    assert health["pool"] == health["mount_pool"] == {"idle": 1, "busy": 0, "unhealthy": 0}
 
 
 async def test_health_zero_disk_mutation_when_uninitialized(session, project, tmp_path, monkeypatch):
@@ -1023,12 +1019,12 @@ async def test_health_zero_disk_mutation_when_uninitialized(session, project, tm
     assert not health["daemon_alive"] and not health["dispatch_allowed"]
     assert health["db_ok"] and "db_error" not in health
     assert health["active_tasks"] == 0
-    assert health["pool"] == {"idle": 0, "available": 0, "reserved": 0, "busy": 0, "unhealthy": 0}
+    assert health["pool"] == {"idle": 0, "busy": 0, "unhealthy": 0}
     assert not health["ax"]["ok"] and health["ax"]["error"] == "daemon_offline"
     health_cwd = await call(session, "get_subagent_health", {"cwd": str(project)})
     assert not fresh_state.exists()
     assert health_cwd["dual_allowlist"]["ok"]
-    assert health_cwd["mount_pool"] == {"idle": 0, "available": 0, "reserved": 0, "busy": 0, "unhealthy": 0}
+    assert health_cwd["mount_pool"] == {"idle": 0, "busy": 0, "unhealthy": 0}
 
 
 async def test_health_snapshot_busy_is_retryable(session, project, monkeypatch):
@@ -1283,28 +1279,16 @@ async def test_zero_wait_status_and_enqueue_honor_busy_timeout_ms(session, proje
 async def test_app_only_dispatch_skips_host_quarantine_busy_check(session, project, monkeypatch):
     calls = []
 
-    def busy_snapshot():
-        calls.append("called")
+    def busy_snapshot(*, raise_on_busy=False, raise_on_missing=False):
+        calls.append((raise_on_busy, raise_on_missing))
         raise sqlite3.OperationalError("database is busy")
 
-    monkeypatch.setattr(host_db, "inspect_db_readonly", busy_snapshot)
+    monkeypatch.setattr(host_db, "list_quarantined_workspaces_readonly", busy_snapshot)
     app_only = await dispatch(session, project, host_commands=False)
     assert app_only["status"] == "pending"
     assert calls == []
     assert (await dispatch(session, project, host_commands=True, error="db_busy"))["retryable"]
-    assert calls == ["called"]
-
-
-async def test_health_exposes_allow_fresh_conversation(session, project):
-    state = db.read_daemon_state() or {}
-    db.write_daemon_state({**state, "allow_fresh_conversation": True})
-    health = await call(session, "get_subagent_health", {"cwd": str(project)})
-    assert health["allow_fresh_conversation"] is True
-    db.write_daemon_state({**state, "allow_fresh_conversation": False})
-    health_off = await call(session, "get_subagent_health", {"cwd": str(project)})
-    assert health_off["allow_fresh_conversation"] is True
-    db.write_daemon_state({**state, "heartbeat_at": "invalid"})
-    assert (await call(session, "get_subagent_health", {}))["allow_fresh_conversation"] is False
+    assert calls == [(True, True)]
 
 
 
@@ -1440,22 +1424,23 @@ async def test_unicode_digit_task_ids_rejected(session, project, bad_id):
         await call(session, tool, {"task_id": bad_id}, "invalid_parameters")
 
 
-async def test_future_schema_version_and_wal_schema_ready(project):
+async def test_future_schema_version_and_wal_schema_ready(project, monkeypatch):
     db_path = db.init_db()
     with closing(sqlite3.connect(db_path, isolation_level=None)) as conn:
         conn.execute("PRAGMA journal_mode=DELETE")
     for suffix in ("-wal", "-shm"):
         db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
-    inspected = db.inspect_db_readonly()
     snap = db.readonly_subagent_snapshot()
-    assert inspected["schema_version"] == snap["schema_version"] == 3
-    assert inspected["schema_ready"] is False and snap["schema_ready"] is False
+    assert snap["schema_version"] == 3
+    assert snap["schema_ready"] is False
 
     # Case-insensitive WAL check on supplied snapshot.
     mem = sqlite3.connect(":memory:", factory=db.SnapshotConnection)
     mem.source_journal_mode = "WAL"
     db._install_schema(mem)
-    assert db.inspect_db_readonly(connect_fn=lambda _: mem)["schema_ready"] is True
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "connect_db_readonly", lambda *_: mem)
+        assert db.readonly_subagent_snapshot()["schema_ready"] is True
 
     # Future schema version (user_version = 4) is rejected on writable open and never downgraded.
     with closing(sqlite3.connect(db_path, isolation_level=None)) as conn:
@@ -1468,8 +1453,6 @@ async def test_future_schema_version_and_wal_schema_ready(project):
         future_mem.execute("PRAGMA user_version = 4")
         with pytest.raises(sqlite3.DatabaseError, match="Cannot downgrade"):
             db._install_schema(future_mem)
-    assert db.inspect_db_readonly()["schema_version"] == 4
-    assert db.inspect_db_readonly()["schema_ready"] is False
     assert db.readonly_subagent_snapshot()["schema_version"] == 4
     assert db.readonly_subagent_snapshot()["schema_ready"] is False
 
@@ -1560,7 +1543,7 @@ async def test_health_mount_pool_matches_via_same_workspace_and_db_rejects_nul_p
         lambda a, b: {a, b} == {root, alias_mount} or orig_same(a, b),
     )
     health = await call(session, "get_subagent_health", {"cwd": str(project)})
-    assert health["mount_pool"] == {"idle": 1, "available": 1, "reserved": 0, "busy": 1, "unhealthy": 0}
+    assert health["mount_pool"] == {"idle": 1, "busy": 1, "unhealthy": 0}
 
 
 @pytest.mark.parametrize(

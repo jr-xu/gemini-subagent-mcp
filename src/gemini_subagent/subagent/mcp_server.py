@@ -31,6 +31,7 @@ from gemini_subagent.mcp_common import (
     is_db_busy_error,
     json_list_result,
     json_result,
+    mcp_db_busy_timeout_ms,
     none_to,
     same_workspace,
     validate_quarantined_workspaces,
@@ -63,11 +64,6 @@ def _default_wait_seconds() -> int:
     return clamp_env_int("SUBAGENT_DEFAULT_WAIT_SECONDS", 45, 0, _max_wait_seconds())
 
 
-def _mcp_db_busy_timeout_ms(remaining_seconds: float | None = None) -> int:
-    ms = clamp_env_int("SUBAGENT_MCP_DB_BUSY_TIMEOUT_MS", 2000, 100, 5000)
-    return ms if remaining_seconds is None else max(100, min(ms, int(remaining_seconds * 1000)))
-
-
 async def _run_db(
     fn: Callable[..., _T],
     *args: Any,
@@ -84,7 +80,7 @@ async def _run_db(
                 remaining = max(remaining, min_remaining)
             elif remaining <= 0:
                 remaining = None
-        ms = _mcp_db_busy_timeout_ms(remaining)
+        ms = mcp_db_busy_timeout_ms("SUBAGENT_MCP_DB_BUSY_TIMEOUT_MS", remaining)
         with db.db_busy_timeout(ms), host_db.db_busy_timeout(ms):
             return fn(*args, **kwargs)
 
@@ -168,13 +164,8 @@ def _daemon_ax_status(daemon: dict, daemon_alive: bool) -> dict:
             "gemini_running": None,
             "connected_folders": [],
         }
-    value = ax_check.get("code")
-    try:
-        if value is not None and type(value) not in (int, str):
-            raise TypeError
-        code = 0 if value is None else int(value)
-    except (TypeError, ValueError):
-        code = 1
+    parsed = ax_client.parse_ax_check_code(ax_check.get("code"))
+    code = 1 if parsed is None else parsed
     ok = bool(not code and ax_check.get("ok") is True)
     result = {
         "source": "daemon_state",
@@ -233,13 +224,9 @@ def _check_approval_ceiling(approval: dict, request_mode: str, host_commands: bo
 
 
 def _quarantines(raw_state: dict | None) -> list[dict] | None:
-    # list_quarantined_workspaces opens a writable connection and migrates old buses.
     try:
-        with host_db.db_busy_timeout(_mcp_db_busy_timeout_ms()):
-            info = host_db.inspect_db_readonly()
-        if not info.get("schema_ready"):
-            return None
-        raw = info["quarantined"]
+        with host_db.db_busy_timeout(mcp_db_busy_timeout_ms("SUBAGENT_MCP_DB_BUSY_TIMEOUT_MS")):
+            raw = host_db.list_quarantined_workspaces_readonly(raise_on_busy=True, raise_on_missing=True)
     except FileNotFoundError:
         if raw_state is None and os.path.lexists(host_db.get_host_state_path()):
             return None
@@ -451,7 +438,7 @@ def _status(task: dict, *, reconciled: bool = False) -> dict:
     )
     if not terminal:
         try:
-            size, capped = db.stat_task_result(Path(task["cwd"]), tid)
+            size, capped = db.inspect_task_result(Path(task["cwd"]), tid, check_done=False)[:2]
         except (OSError, ValueError):
             pass
         else:
@@ -638,7 +625,7 @@ def _cancel(task_id: str, cancel_host_commands: bool) -> dict:
             workspace_key=task["workspace_key"],
             since_iso=task["created_at"],
             max_active=sys.maxsize,
-            busy_timeout_ms=_mcp_db_busy_timeout_ms(),
+            busy_timeout_ms=mcp_db_busy_timeout_ms("SUBAGENT_MCP_DB_BUSY_TIMEOUT_MS"),
         )
         if not activity["available"]:
             bus_dir = host_db.get_bus_dir()
@@ -740,7 +727,6 @@ def _health(cwd: str) -> dict:
         "ax": _daemon_ax_status(daemon, daemon_alive),
         "approval_policy": approval,
         "dispatch_allowed": daemon_alive and sec["allow_dispatch"],
-        "allow_fresh_conversation": daemon_alive,
         "max_wait_seconds": _max_wait_seconds(),
         "default_wait_seconds": _default_wait_seconds(),
         "host": {

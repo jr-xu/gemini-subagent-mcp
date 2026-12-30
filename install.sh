@@ -87,8 +87,7 @@ if (( ! DRY )); then cd "$SRC"; fi
 run rsync -a --delete --exclude=.venv --exclude=.git --exclude=__pycache__ --exclude=.pytest_cache \
     --exclude=.ruff_cache --exclude=GeminiSubagent.app --exclude=.gemini-subagent-install \
     --exclude=gemini-ax-helper --exclude=gemini-ax-helper.sha256 --exclude=.gemini-ax-helper.build.lock \
-    --exclude=gemini-subagent-launcher --exclude=gemini-subagent-launcher.sha256 \
-    --exclude=gemini-subagent-launcher.identity \
+    --exclude=gemini-subagent-launcher.sha256 --exclude=gemini-subagent-launcher.identity \
     pyproject.toml uv.lock README.md SECURITY.md CONTRACTS.md LICENSE src skills tests install.sh uninstall.sh "$COMMON" "$DIR/"
 echo "Working directory: $DIR"
 if (( ! DRY )); then cd "$DIR"; fi

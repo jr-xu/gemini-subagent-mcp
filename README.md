@@ -80,7 +80,7 @@ gemini-subagent vm-doctor --strict --json
 gemini-subagent setup-agent --agent all --vm
 ```
 
-检查 `ready`、`issues` 和 `hints`（含 `gemini_app.ui_warning` 窗口/侧边栏可读性提示）。每个挂载点都须被虚拟机连接目录和有效派发根覆盖。若 `vm_plist_drift=true`，核对配置后重新运行 `install-vm-service`。未安装 VM plist 时也能检查手动启动的虚拟机。两种 doctor 默认按 `ok` 退出，`--strict` 按 `ready` 退出。`doctor` 不带 `--read-only` 时可初始化或迁移数据库，`vm-doctor` 始终请求虚拟机只读诊断。
+检查 `ready`、`issues` 和 `hints`（含 `gemini_app.ui_warning` 窗口/侧边栏可读性提示）。每个挂载点都须被虚拟机连接目录和有效派发根覆盖。若 `vm_plist_drift=true`，核对配置后重新运行 `install-vm-service`。未安装 VM plist 时也能检查手动启动的虚拟机。两种 doctor 默认按 `ok` 退出，`--strict` 按 `ready` 退出。`doctor` 不带 `--read-only` 时可初始化数据库，`vm-doctor` 始终请求虚拟机只读诊断。
 
 重启客户端。用宿主机绝对路径调用 `get_subagent_health(cwd="/Users/<user>/work/project")`，确认 `db_ok`、`daemon_alive`、`ax.ok`、`ax.ui_warning`、`dispatch_allowed` 和 `dual_allowlist.mount_dir`。缺库时 `db_ok` 也可能为真，用 `guest_doctor.northbound.schema_ready` 复核。涉及命令时再确认 `dual_allowlist.ok`、worker 状态和 `approval_policy`。
 

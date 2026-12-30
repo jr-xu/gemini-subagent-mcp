@@ -9,20 +9,17 @@ import re
 import sqlite3
 import stat
 import sys
-import tempfile
 import threading
 import time
 import uuid
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal
 
 from gemini_subagent import mcp_common
-from gemini_subagent.host.env import paths_overlap, same_workspace, workspace_mutex_key
 from gemini_subagent.mcp_common import (
-    REQUEST_ID_MAX_LEN as REQUEST_ID_MAX_LEN,
     RequestIdConflictError,
     SnapshotConnection,
     connect_sqlite_readonly,
@@ -30,16 +27,17 @@ from gemini_subagent.mcp_common import (
     enable_sqlite_wal,
     ensure_private_dir,
     has_control_chars,
-    is_db_busy_error as is_db_busy_error,
+    is_db_busy_error,
+    open_sqlite_snapshot_readonly,
     parse_iso_utc,
+    paths_overlap,
     read_private_json,
+    same_workspace,
     utc_now_iso,
     validate_request_id,
+    workspace_mutex_key,
     write_private_json,
 )
-
-# The CLI's read-only doctor still passes this factory to sqlite3.connect.
-_SnapshotConnection = SnapshotConnection
 
 CURRENT_SCHEMA_VERSION = 3
 _TASK_COLUMNS = {
@@ -86,7 +84,6 @@ MAX_VALID_PID = 2_147_483_647
 
 _INIT_LOCK = threading.Lock()
 _DB_FILES_LOCK = threading.Lock()
-_SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 _INITIALIZED_DB_PATHS: dict[Path, tuple[int, int, int, int]] = {}
 _DB_BUSY_TIMEOUT_MS: ContextVar[int | None] = ContextVar("host_db_busy_timeout_ms", default=None)
 
@@ -248,14 +245,14 @@ def _prepare_db_files(db_path: Path) -> None:
                 pass  # A concurrent process created it. Validate below without reopening.
             else:
                 os.close(fd)
-    mcp_common.ensure_sqlite_files_private(db_path, lock=_DB_FILES_LOCK, sidecars=_SQLITE_SIDECARS)
+    mcp_common.ensure_sqlite_files_private(db_path, lock=_DB_FILES_LOCK)
 
 
 def connect_db(bus_dir: str | Path | None = None) -> sqlite3.Connection:
     """Open a lightweight SQLite connection with per-connection pragmas."""
     db_path = get_db_path(bus_dir)
     if _is_initialized(db_path):
-        mcp_common.ensure_sqlite_files_private(db_path, lock=_DB_FILES_LOCK, sidecars=_SQLITE_SIDECARS)
+        mcp_common.ensure_sqlite_files_private(db_path, lock=_DB_FILES_LOCK)
     else:
         _prepare_db_files(db_path)
     return _open_db(db_path)
@@ -299,85 +296,16 @@ def connect_db_readonly(bus_dir: str | Path | None = None) -> SnapshotConnection
     return _readonly_snapshot(get_db_path(bus_dir))
 
 
-def _clone_snapshot(path: Path, dest: Path) -> bool:
-    """Clone a stable DB/WAL pair on APFS without opening the live SQLite files."""
-    clone = mcp_common._darwin_clonefileat()
-    if clone is None:
-        return False
-    with mcp_common._directory_fd(path.parent) as parent, ExitStack() as cleanup:
-        if os.fstat(parent).st_uid != os.geteuid():
-            raise OSError(f"Refusing unsafe bus directory: {path.parent}")
-        try:
-            logs_info = os.lstat("logs", dir_fd=parent)
-        except FileNotFoundError:
-            logs_info = None
-        if logs_info is not None and stat.S_ISLNK(logs_info.st_mode):
-            raise OSError("Refusing symlinked logs directory")
-
-        def signatures() -> dict[str, tuple[int, ...]]:
-            result = {}
-            for suffix in ("", *_SQLITE_SIDECARS):
-                name = path.name + suffix
-                try:
-                    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                except FileNotFoundError:
-                    if not suffix:
-                        raise
-                    continue
-                if suffix and stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
-                    # A closing writer can unlink its WAL/SHM during the directory lookup.
-                    raise BlockingIOError(f"SQLite sidecar disappeared: {name}")
-                result[suffix] = mcp_common._sqlite_signature(info, path.with_name(name))
-            return result
-
-        before = signatures()
-        if "-journal" in before and before["-journal"][2]:
-            raise BlockingIOError("active rollback journal")
-        try:
-            cloned = mcp_common._try_clone_pair(
-                clone, path, path.with_name(path.name + "-wal"), dest, dest.with_name(dest.name + "-wal"),
-                parent, before[""], before.get("-wal"), cleanup,
-            )
-        except OSError as exc:
-            if before != signatures():
-                raise BlockingIOError("SQLite sidecars changed during snapshot") from exc
-            raise
-        if cloned is False or before != signatures():
-            raise BlockingIOError("SQLite files changed during snapshot")
-        if cloned is None:
-            return False
-        cleanup.pop_all()
-        return True
-
-
 @contextmanager
 def _query_snapshot(path: Path, busy_timeout_ms: int | None = None) -> Iterator[sqlite3.Connection]:
     """Read only the pages needed by a short query. Never let SQLite edit the source WAL index."""
-    timeout = _current_readonly_busy_timeout_ms() if busy_timeout_ms is None else max(0, busy_timeout_ms)
-    if sys.platform == "darwin":
-        deadline = time.monotonic() + timeout / 1000
-        while True:
-            with tempfile.TemporaryDirectory(prefix="host-query-") as tmp:
-                snapshot = Path(tmp) / path.name
-                try:
-                    if not _clone_snapshot(path, snapshot):
-                        break
-                except BlockingIOError as exc:
-                    # A concurrent commit/checkpoint needs a new pair, never a raw open/close
-                    # of the live DB that would drop another thread's SQLite locks.
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise sqlite3.OperationalError(f"database is busy: {exc}") from exc
-                    time.sleep(min(0.005, remaining))
-                    continue
-                with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)) as conn:
-                    conn.row_factory = sqlite3.Row
-                    conn.execute(f"PRAGMA busy_timeout = {int(timeout)}")
-                    conn.execute("PRAGMA query_only = ON")
-                    yield conn
-                return
-    # Other filesystems may not support copy-on-write clones.
-    with closing(_readonly_snapshot(path, timeout)) as conn:
+    timeout = _current_readonly_busy_timeout_ms() if busy_timeout_ms is None else max(0, int(busy_timeout_ms))
+    with open_sqlite_snapshot_readonly(
+        path,
+        busy_timeout_ms=timeout,
+        verify_subdirs=("logs",),
+        tmp_prefix="host-query-",
+    ) as conn:
         yield conn
 
 
@@ -386,7 +314,7 @@ def inspect_db_readonly(
     *,
     connect_fn: Callable[[str | Path | None], sqlite3.Connection] | None = None,
 ) -> dict[str, Any]:
-    """Inspect bus.db schema readiness, legacy task counts, and quarantined workspaces read-only."""
+    """Inspect bus.db schema readiness and quarantined workspaces read-only."""
     db_path = get_db_path(bus_dir)
     conn = connect_db_readonly(bus_dir) if connect_fn is None else connect_fn(bus_dir)
     try:
@@ -396,21 +324,12 @@ def inspect_db_readonly(
 
         schema_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
         schema_ready = _is_schema_ready_readonly(conn)
-        task_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tasks);").fetchall()}
-
-        legacy_filter = "WHERE COALESCE(kind, '') != 'shell'" if "kind" in task_cols else ""
-        counts = conn.execute(
-            f"SELECT COUNT(*), COUNT(CASE WHEN status = 'pending' THEN 1 END) FROM tasks {legacy_filter}"
-        ).fetchone()
-        legacy = {"total": counts[0], "pending": counts[1]}
-
         quarantined = _quarantine_rows(conn) if "workspace_quarantine" in tables else []
 
         return {
             "db_path": db_path,
             "schema_version": schema_version,
             "schema_ready": schema_ready,
-            "legacy": legacy,
             "quarantined": quarantined,
         }
     finally:
@@ -463,7 +382,7 @@ def _is_schema_ready_readonly(conn: sqlite3.Connection) -> bool:
     if str(mode).lower() != "wal":
         return False
     uv_row = conn.execute("PRAGMA user_version;").fetchone()
-    if uv_row is None or int(uv_row[0]) not in (2, CURRENT_SCHEMA_VERSION):
+    if uv_row is None or int(uv_row[0]) != CURRENT_SCHEMA_VERSION:
         return False
     tables, indexes = _inspect_schema_objects(conn)
     if not all(t in tables for t in _REQUIRED_TABLES):
@@ -481,7 +400,7 @@ def _existing_db_transaction(
     required_table: str,
     required_columns: Iterable[str],
 ) -> Iterator[sqlite3.Connection | None]:
-    """Open an existing bus.db in BEGIN IMMEDIATE without creating or migrating schema v2 -> v3."""
+    """Open an existing schema v3 bus.db in BEGIN IMMEDIATE without creating it."""
     if required_table not in _REQUIRED_TABLES:
         raise ValueError(f"Unsupported required table: {required_table!r}")
     db_path = get_db_path(bus_dir)
@@ -501,7 +420,7 @@ def _existing_db_transaction(
             return
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
             raise OSError(f"Refusing unsafe SQLite DB: {db_path}")
-    mcp_common.ensure_sqlite_files_private(db_path, lock=_DB_FILES_LOCK, sidecars=_SQLITE_SIDECARS)
+    mcp_common.ensure_sqlite_files_private(db_path, lock=_DB_FILES_LOCK)
     try:
         raw_conn = _open_db(db_path, exist_only=True)
     except sqlite3.OperationalError:
@@ -511,9 +430,7 @@ def _existing_db_transaction(
         raise
     with closing(raw_conn) as conn, conn:
         conn.execute("BEGIN IMMEDIATE;")
-        version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
-        if version not in (2, CURRENT_SCHEMA_VERSION):
-            raise sqlite3.DatabaseError(f"Unsupported host schema version {version}")
+        _checked_schema_version(conn)
         if not _is_schema_ready_readonly(conn):
             raise sqlite3.OperationalError("SQLite DB schema is not ready for host operations")
         cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({required_table});").fetchall()}
@@ -525,85 +442,20 @@ def _existing_db_transaction(
         yield conn
 
 
-_TASK_V3_NOT_NULL_DEFAULTS: dict[str, str] = {
-    "kind": "'legacy'",
-    "prompt": "''",
-    "cwd": "''",
-    "status": "'failed'",
-    "log_path": "''",
-    "cancel_requested": "0",
-    "log_capped": "0",
-    "truncated": "0",
-    "created_at": "''",
-    "updated_at": "''",
-}
-
-
-def _collect_custom_task_indexes(conn: sqlite3.Connection) -> list[str]:
-    """Collect non-required legacy task indexes whose columns all survive in schema v3."""
-    required = set(_REQUIRED_INDEXES)
-    preserved: list[str] = []
-    rows = conn.execute(
-        "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'tasks' AND sql IS NOT NULL"
-    ).fetchall()
-    for row in rows:
-        name = row["name"]
-        if name in required:
-            continue
-        quoted = name.replace('"', '""')
-        info_rows = conn.execute(f'PRAGMA index_info("{quoted}")').fetchall()
-        if any(info["name"] is not None and info["name"] not in _TASK_COLUMNS for info in info_rows):
-            continue
-        preserved.append(row["sql"])
-    return preserved
-
-
-def _migrate_schema(conn: sqlite3.Connection) -> None:
-    """Upgrade inside an immediate transaction. Recheck the version after acquiring the lock."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version > CURRENT_SCHEMA_VERSION:
-        raise sqlite3.DatabaseError(f"Unsupported host schema version {version}")
+def _install_schema(conn: sqlite3.Connection) -> None:
+    """Create schema v3 on a fresh DB, or verify an existing v3 DB inside BEGIN IMMEDIATE."""
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
-    if existing and version < 2:
-        # Commands with no recorded kind must never acquire the new shell default.
-        if "kind" not in existing:
-            conn.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'legacy'")
-            existing.add("kind")
-        if "queue_expires_at" not in existing:
-            conn.execute("ALTER TABLE tasks ADD COLUMN queue_expires_at TEXT")
-            existing.add("queue_expires_at")
-        conn.execute(
-            """
-            UPDATE tasks SET status = 'cancelled', exit_code = -15,
-                summary = 'Cancelled legacy pending shell task during upgrade. Re-submit manually if needed.',
-                updated_at = ?
-            WHERE status = 'pending' AND kind = 'shell' AND queue_expires_at IS NULL
-            """,
-            (utc_now_iso(),),
-        )
-
-    definitions = ", ".join(f"{name} {spec}" for name, spec in _TASK_COLUMNS.items())
-    custom_indexes: list[str] = []
-    if not existing:
+    if existing:
+        if version != CURRENT_SCHEMA_VERSION:
+            raise sqlite3.DatabaseError(f"Unsupported host schema version {version}")
+        if not _TASK_COLUMNS.keys() <= existing:
+            raise sqlite3.DatabaseError("Missing required columns in host tasks table")
+    else:
+        if version not in (0, CURRENT_SCHEMA_VERSION):
+            raise sqlite3.DatabaseError(f"Unsupported host schema version {version}")
+        definitions = ", ".join(f"{name} {spec}" for name, spec in _TASK_COLUMNS.items())
         conn.execute(f"CREATE TABLE tasks ({definitions})")
-    elif version < 3:
-        custom_indexes = _collect_custom_task_indexes(conn)
-        conn.execute(f"CREATE TABLE tasks_v3 ({definitions})")
-        # Preserve rowid as well as the task id: rowid breaks ties in queue order.
-        preserved_cols = [name for name in _TASK_COLUMNS if name in existing]
-        target_cols = ", ".join(["rowid", *preserved_cols])
-        select_exprs = [
-            f"COALESCE({name}, {_TASK_V3_NOT_NULL_DEFAULTS[name]})"
-            if name in _TASK_V3_NOT_NULL_DEFAULTS
-            else name
-            for name in preserved_cols
-        ]
-        select_cols = ", ".join(["rowid", *select_exprs])
-        conn.execute(f"INSERT INTO tasks_v3 ({target_cols}) SELECT {select_cols} FROM tasks")
-        conn.execute("DROP TABLE tasks")
-        conn.execute("ALTER TABLE tasks_v3 RENAME TO tasks")
-    elif not _TASK_COLUMNS.keys() <= existing:
-        raise sqlite3.DatabaseError("Missing required columns in host tasks table")
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS workspace_quarantine (
@@ -620,54 +472,45 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         ON tasks (request_id) WHERE request_id IS NOT NULL
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_cwd_created ON tasks (cwd, created_at DESC)")
-    for sql in custom_indexes:
-        try:
-            conn.execute(sql)
-        except sqlite3.OperationalError:
-            continue
-    if version < CURRENT_SCHEMA_VERSION:
+    if version != CURRENT_SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
 
 
 def _checked_schema_version(conn: sqlite3.Connection) -> int:
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version > CURRENT_SCHEMA_VERSION:
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version != CURRENT_SCHEMA_VERSION:
         raise sqlite3.DatabaseError(f"Unsupported host schema version {version}")
     return version
 
 
 def init_db(bus_dir: str | Path | None = None) -> Path:
-    """Ensure private bus directories, WAL mode, atomic schema migrations, and indexes exist."""
+    """Ensure private bus directories, WAL mode, schema v3 tables, and indexes exist."""
     db_path = get_db_path(bus_dir)
     # Only ordinary queue operations use the identity cache. Explicit initialization
-    # must also see a legacy schema restored in place on the same inode.
+    # re-checks schema readiness even if the DB was modified in place on the same inode.
     with _INIT_LOCK:
         _INITIALIZED_DB_PATHS.pop(db_path, None)
         _prepare_db_files(db_path)
         identity = _db_identity(db_path)
         with closing(_open_db(db_path)) as conn:
-            version = _checked_schema_version(conn)
-            if version < CURRENT_SCHEMA_VERSION or not _is_schema_ready_readonly(conn):
+            if not _is_schema_ready_readonly(conn):
+                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                has_tasks = (
+                    conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks';").fetchone()
+                    is not None
+                )
+                if version not in (0, CURRENT_SCHEMA_VERSION) or (has_tasks and version != CURRENT_SCHEMA_VERSION):
+                    raise sqlite3.DatabaseError(f"Unsupported host schema version {version}")
                 enable_sqlite_wal(conn, busy_timeout_ms=_current_busy_timeout_ms())
-                with _transaction(conn=conn):
-                    _migrate_schema(conn)
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    _install_schema(conn)
 
         if identity != _db_identity(db_path):
             raise OSError(f"SQLite DB or logs directory changed during initialization: {db_path}")
-        mcp_common.ensure_sqlite_files_private(db_path, lock=_DB_FILES_LOCK, sidecars=_SQLITE_SIDECARS)
+        mcp_common.ensure_sqlite_files_private(db_path, lock=_DB_FILES_LOCK)
         _INITIALIZED_DB_PATHS[db_path] = identity
     return db_path
-
-
-def _parse_json_column(raw: Any, default: Any) -> Any:
-    if raw is None or raw == "":
-        return default
-    if not isinstance(raw, str):
-        return raw
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return default
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -675,13 +518,17 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     data["cancel_requested"] = bool(data.get("cancel_requested", 0))
     data["truncated"] = bool(data.get("truncated", 0))
     data["log_capped"] = bool(data.get("log_capped", 0))
-    parsed_evidence = _parse_json_column(data.get("evidence_json"), default=None)
+    raw_evidence = data.get("evidence_json")
+    parsed_evidence: Any = None
+    if isinstance(raw_evidence, str) and raw_evidence:
+        try:
+            parsed_evidence = json.loads(raw_evidence)
+        except json.JSONDecodeError:
+            parsed_evidence = None
+    elif isinstance(raw_evidence, dict):
+        parsed_evidence = raw_evidence
     data["evidence"] = parsed_evidence if isinstance(parsed_evidence, dict) else None
     return data
-
-
-def _validate_request_id(request_id: str | None) -> str | None:
-    return validate_request_id(request_id, allow_blank_as_none=True)
 
 
 def _format_enqueued(row_dict: dict[str, Any]) -> dict[str, Any]:
@@ -714,32 +561,12 @@ def _check_request_id_match(
 ) -> dict[str, Any]:
     existing_dict = _row_to_dict(existing)
     existing_fp = existing_dict.get("request_fingerprint")
-    if not isinstance(existing_fp, str) or not existing_fp:
-        existing_prompt = existing_dict.get("prompt")
-        existing_cwd = existing_dict.get("cwd")
-        existing_timeout = existing_dict.get("timeout_seconds")
-        if (
-            isinstance(existing_prompt, str)
-            and isinstance(existing_cwd, str)
-            and isinstance(existing_timeout, int)
-            and not isinstance(existing_timeout, bool)
-        ):
-            try:
-                canonical_existing_cwd = canonicalize_cwd(existing_cwd)
-            except (OSError, ValueError):
-                canonical_existing_cwd = existing_cwd
-            existing_fp = _request_fingerprint(existing_prompt, canonical_existing_cwd, existing_timeout)
-        else:
-            existing_fp = ""
-    if existing_fp != expected_fp:
-        conflict = RequestIdConflictError(
+    if not isinstance(existing_fp, str) or existing_fp != expected_fp:
+        raise RequestIdConflictError(
             f"request_id {clean_request_id!r} already used with different command/cwd/timeout "
             f"(existing task_id={existing_dict['id']})",
             existing_task=existing_dict,
         )
-        # Preserve the host exception attribute for existing callers.
-        conflict.existing_task_id = existing_dict["id"]
-        raise conflict
     return _format_enqueued(existing_dict)
 
 
@@ -789,7 +616,7 @@ def enqueue_command(
         if queue_ttl_seconds < 1:
             raise ValueError(f"queue_ttl_seconds must be >= 1, got: {queue_ttl_seconds}")
 
-    clean_request_id = _validate_request_id(request_id)
+    clean_request_id = validate_request_id(request_id, allow_blank_as_none=True)
     req_fp = _request_fingerprint(command, normalized_cwd, timeout_seconds) if clean_request_id else None
 
     ws_key = _checked_workspace_key(workspace_key, require_absolute=True) if workspace_key is not None else None
@@ -852,17 +679,15 @@ def enqueue_command(
 
 def list_pending_shell_cwds(
     bus_dir: str | Path | None = None,
-    only_unresolved: bool = False,
     *,
     conn: sqlite3.Connection | None = None,
 ) -> list[tuple[str, str, str | None]]:
     """Return (task_id, cwd, workspace_key) for pending shell tasks."""
-    extra = "AND (workspace_key IS NULL OR TRIM(workspace_key) = '')" if only_unresolved else ""
     with _db_conn(bus_dir, conn=conn) as conn:
         rows = conn.execute(
-            f"""
+            """
             SELECT id, cwd, workspace_key FROM tasks
-            WHERE status = 'pending' AND kind = 'shell' {extra}
+            WHERE status = 'pending' AND kind = 'shell'
             ORDER BY created_at ASC, rowid ASC;
             """
         ).fetchall()
@@ -904,33 +729,6 @@ def reset_pending_workspace_keys(bus_dir: str | Path | None = None) -> int:
         )
         count = cur.rowcount
         return count
-
-
-def reject_legacy_tasks(bus_dir: str | Path | None = None) -> int:
-    """Fail any pending non-shell legacy tasks so they are never executed via bash."""
-    now = utc_now_iso()
-    msg = "Rejected legacy non-shell task: gemini-bus removed non-shell execution."
-    with _db_conn(bus_dir) as conn:
-        if conn.execute(
-            "SELECT 1 FROM tasks WHERE status = 'pending' AND COALESCE(kind, '') != 'shell' LIMIT 1;"
-        ).fetchone() is None:
-            return 0
-        with _transaction(conn=conn):
-            cur = conn.execute(
-                """
-                UPDATE tasks
-                SET status = 'failed',
-                    exit_code = -4,
-                    pid = NULL,
-                    summary = ?,
-                    updated_at = ?
-                WHERE status = 'pending'
-                  AND COALESCE(kind, '') != 'shell';
-                """,
-                (msg, now),
-            )
-            count = cur.rowcount
-            return count
 
 
 def effective_queue_expiry(
@@ -1266,19 +1064,10 @@ def _workspace_activity_rows(
 ) -> Iterator[sqlite3.Row]:
     """Filter shell rows by activity window, queue expiry, and workspace overlap."""
     overlaps: dict[str, bool] = {}
-    task_cols = {
-        row["name"]
-        for row in conn.execute("PRAGMA table_info(tasks);").fetchall()
-    }
-    expires_expr = (
-        "queue_expires_at"
-        if "queue_expires_at" in task_cols
-        else "NULL AS queue_expires_at"
-    )
     now_dt = datetime.now(timezone.utc)
     rows = conn.execute(
-        f"""
-        SELECT rowid, id, status, prompt, cwd, workspace_key, created_at, started_at, updated_at, exit_code, {expires_expr}
+        """
+        SELECT rowid, id, status, prompt, cwd, workspace_key, created_at, started_at, updated_at, exit_code, queue_expires_at
         FROM tasks
         WHERE kind = 'shell' AND (
             status IN ('running', 'pending') OR COALESCE(julianday(created_at) >= julianday(?), 1)
@@ -1740,20 +1529,36 @@ def _quarantine_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-def list_quarantined_workspaces_readonly(bus_dir: str | Path | None = None) -> list[dict[str, Any]] | None:
-    """Return [] for a missing DB, None for an unsafe or unreadable quarantine."""
+def list_quarantined_workspaces_readonly(
+    bus_dir: str | Path | None = None,
+    *,
+    raise_on_busy: bool = False,
+    raise_on_missing: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Return [] for a missing DB (or raise FileNotFoundError if raise_on_missing), None if unsafe/unreadable."""
+    db_path: Path | None = None
     try:
-        path = get_db_path(bus_dir)
-        if path.parent.is_symlink():
+        db_path = get_db_path(bus_dir)
+        if db_path.parent.is_symlink():
             return None
         try:
-            path.lstat()
+            db_path.lstat()
         except FileNotFoundError:
+            if raise_on_missing:
+                raise FileNotFoundError(db_path) from None
             return []
-        with _query_snapshot(path) as conn:
+        with _query_snapshot(db_path) as conn:
             if not _is_schema_ready_readonly(conn):
                 return None
             return mcp_common.validate_quarantined_workspaces(_quarantine_rows(conn))
+    except FileNotFoundError:
+        if raise_on_missing:
+            raise FileNotFoundError(db_path) from None
+        return []
+    except sqlite3.OperationalError as exc:
+        if raise_on_busy and is_db_busy_error(exc):
+            raise
+        return None
     except (OSError, sqlite3.Error, ValueError):
         return None
 
@@ -1871,17 +1676,13 @@ def prune_tasks(
             return empty
         keep_ids = {r["id"] for r in keep_rows[:safe_min]}
 
-        tables, _ = _inspect_schema_objects(conn)
-        exclude_quarantined = (
-            "AND id NOT IN (SELECT task_id FROM workspace_quarantine)" if "workspace_quarantine" in tables else ""
-        )
         candidates = conn.execute(
             f"""
             SELECT id FROM tasks
             WHERE status IN ({placeholders})
               AND julianday(updated_at) IS NOT NULL
               AND julianday(updated_at) < julianday(?)
-              {exclude_quarantined};
+              AND id NOT IN (SELECT task_id FROM workspace_quarantine);
             """,
             (*TERMINAL_STATUSES, cutoff),
         ).fetchall()
@@ -1896,24 +1697,12 @@ def prune_tasks(
 
     # Only committed deletions may remove logs. Never trust a stored log_path.
     deleted_logs = freed_bytes = 0
-    if deleted_ids:
+    log_names = [f"{tid}.log" for tid in deleted_ids if validate_task_id(tid)]
+    if log_names:
         try:
-            with mcp_common._directory_fd(logs_dir) as logs_fd:
-                if os.fstat(logs_fd).st_uid == os.geteuid():
-                    for tid in deleted_ids:
-                        if not validate_task_id(tid):
-                            continue
-                        name = f"{tid}.log"
-                        try:
-                            info = os.lstat(name, dir_fd=logs_fd)
-                            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
-                                continue
-                            if not dry_run:
-                                os.unlink(name, dir_fd=logs_fd)
-                        except OSError:
-                            continue
-                        deleted_logs += 1
-                        freed_bytes += info.st_size
+            deleted_logs, freed_bytes = mcp_common.prune_private_files_in_dir(
+                logs_dir, log_names, dry_run=dry_run, skip_unsafe=True
+            )
         except OSError:
             pass
 

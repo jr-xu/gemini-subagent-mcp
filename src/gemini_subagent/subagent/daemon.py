@@ -135,17 +135,14 @@ class SubagentDaemonConfig:
         return config
 
 
-def _open_lock(path: Path, *, blocking: bool = True) -> IO[str]:
-    """The direct CLI waits for AX. The scheduler requeues on contention."""
-    while True:
-        try:
-            return acquire_exclusive_lock(path, label="AX operation")
-        except RuntimeError as exc:
-            if not isinstance(exc.__cause__, BlockingIOError):
-                raise
-            if not blocking:
-                raise exc.__cause__ from None
-            time.sleep(0.05)
+def _open_lock(path: Path) -> IO[str]:
+    """Acquire the AX lock without blocking so the scheduler can requeue on contention."""
+    try:
+        return acquire_exclusive_lock(path, label="AX operation")
+    except RuntimeError as exc:
+        if isinstance(exc.__cause__, BlockingIOError):
+            raise exc.__cause__ from None
+        raise
 
 
 def acquire_daemon_lock(state_dir=None) -> IO[str]:
@@ -207,8 +204,6 @@ def _reply_diag_fields(reply: dict) -> dict[str, Any]:
         value = reply.get(key)
         if isinstance(value, str) and value:
             diag[key] = value[:256]
-        elif isinstance(value, bool):
-            diag[key] = value
         elif isinstance(value, list):
             items = [item[:256] for item in value[:8] if isinstance(item, str) and item]
             if items:
@@ -250,13 +245,12 @@ def _clean_landmarks(raw: object) -> dict[str, dict[str, Any]] | None:
 def _normalize_ax_check(code: int, reply: dict) -> dict[str, Any]:
     value = reply.get("code") if code is None or (type(code) is int and code == 0) else code
     error = reply.get("error")
-    try:
-        if value is not None and type(value) not in (int, str):
-            raise TypeError
-        effective_code = 0 if value is None else int(value)
-    except (TypeError, ValueError):
+    parsed = ax_client.parse_ax_check_code(value)
+    if parsed is None:
         effective_code = 1
         error = "invalid_ax_check_code"
+    else:
+        effective_code = parsed
     ok = bool(not effective_code and reply.get("ok") is True)
     if ok:
         error = None
@@ -296,17 +290,16 @@ class _Watch:
     operation: str = ""
     future: Future | None = None
     stopping: tuple | None = None
-    deferred_done: bool = False
-    result_check: driver.ResultCheck | None = None
-    last_result_sig: driver.ResultSignature | None = None
+    result_check: db.ResultCheck | None = None
+    last_result_sig: db.ResultSignature | None = None
     recovered: bool = False
-    done_seen_sig: driver.ResultSignature | None = None
+    done_seen_sig: db.ResultSignature | None = None
     done_seen_at: float = 0
     denied_cards: dict[tuple[str, str], tuple[str, float]] = field(default_factory=dict)
 
 
 def _observe_result_progress(
-    watch: _Watch, task: dict, signature: driver.ResultSignature | None, now: float
+    watch: _Watch, task: dict, signature: db.ResultSignature | None, now: float
 ) -> float | None:
     """Detect non-empty result.md growth on guest clock, clamping only first post-restart observation."""
     first_recovered = watch.recovered
@@ -459,7 +452,7 @@ class SubagentDaemon:
                 _, _, tid, operation, arg, future = job
                 try:
                     try:
-                        lock = _open_lock(db.get_ax_lock_path(self.state_dir), blocking=False)
+                        lock = _open_lock(db.get_ax_lock_path(self.state_dir))
                     except BlockingIOError:
                         # Let urgent operations overtake a job waiting behind the CLI.
                         self._jobs.put(job)
@@ -554,7 +547,7 @@ class SubagentDaemon:
             access = self._access(task, [mount], require_host=False, snap=snap)
             conv = task["conv_id"]
             # A shell command, DONE, or oversized result may have appeared while this nudge was queued.
-            done, detail, _ = driver.check_result_done(project, tid)
+            done, detail, _ = db.check_result_done(project, tid)
             activity = self._activity(task, snapshot=snap)
             if (
                 activity["active"]
@@ -1059,24 +1052,24 @@ class SubagentDaemon:
         return None
 
     def _activity(self, task: dict, *, snapshot: dict | None = None) -> dict:
-        if snapshot is not None:
-            workspace = task.get("workspace_key") or task["cwd"]
-            since = _timestamp(task["started_at"])
-            active = False
-            latest, latest_at = None, since
-            for key, created, updated in snapshot["shell_updates"]:
-                if created is not None and created < since:
-                    continue
-                if not policy.paths_overlap(workspace, key):
-                    continue
-                if created is None:
-                    active = True
-                if (updated_at := _timestamp(updated)) >= latest_at:
-                    latest, latest_at = updated, updated_at
-            return {"active": active, "latest_shell_at": latest, "available": not snapshot.get("degraded")}
-        return host_db.query_workspace_host_activity(
-            task["cwd"], task.get("workspace_key"), since_iso=task["started_at"], bus_dir=self.config.bus_dir
-        )
+        workspace = task.get("workspace_key") or task["cwd"]
+        since = _timestamp(task["started_at"])
+        if snapshot is None:
+            snapshot = db.read_host_workspace_activity(
+                self.config.bus_dir, shell_updates_since=since, busy_timeout_ms=250
+            )
+        active = False
+        latest, latest_at = None, since
+        for key, created, updated in snapshot["shell_updates"]:
+            if created is not None and created < since:
+                continue
+            if not policy.paths_overlap(workspace, key):
+                continue
+            if created is None:
+                active = True
+            if (updated_at := _timestamp(updated)) >= latest_at:
+                latest, latest_at = updated, updated_at
+        return {"active": active, "latest_shell_at": latest, "available": not snapshot.get("degraded")}
 
     def _progress(self, task: dict, **changes) -> None:
         previous_state = task.get("app_state")
@@ -1385,7 +1378,7 @@ class SubagentDaemon:
 
     def _check_result(self, task: dict, watch: _Watch) -> bool:
         """Defer processing while DONE is settling or an AX write is still in flight."""
-        watch.result_check = driver.check_result_done(Path(task["cwd"]), task["id"], previous=watch.result_check)
+        watch.result_check = db.check_result_done(Path(task["cwd"]), task["id"], previous=watch.result_check)
         done, _, signature = watch.result_check
         if done:
             # Leave completed writes on the watch until stability is confirmed. If the
@@ -1398,13 +1391,11 @@ class SubagentDaemon:
                 if watch.future.cancel():
                     watch.future = None
                 elif not watch.future.done():
-                    watch.deferred_done = True
                     return False
             if observed - watch.done_seen_at < _DONE_STABILITY_SECONDS:
                 return False
         else:
             watch.done_seen_sig = None
-        watch.deferred_done = False
         return True
 
     def _watch_active(self, task: dict, watch: _Watch, now: float, op: str, code: int, reply: dict) -> None:
@@ -1556,7 +1547,6 @@ class SubagentDaemon:
                 "active_tasks": len(self._watches),
                 "max_concurrent_tasks": self.config.max_concurrent_tasks,
                 "allow_dispatch": self.config.allow_dispatch,
-                "allow_fresh_conversation": True,
                 "allow_unrestricted_roots": self.config.allow_unrestricted_roots,
                 "tool_approval_policy": self.config.approval_policy,
                 "tool_approval_allowlist": self._effective_daemon_allowlist(),

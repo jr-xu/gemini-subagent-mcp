@@ -15,6 +15,7 @@ from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
+from conftest import list_pool_entries
 
 from gemini_subagent import mcp_common
 from gemini_subagent.subagent import db, policy
@@ -226,12 +227,11 @@ def _tree_metadata(state):
 def test_readonly_never_initializes(state):
     with pytest.raises(FileNotFoundError):
         db.connect_db_readonly()
-    report = db.inspect_db_readonly()
-    assert not report["db_ok"] and not report["schema_ready"] and report["db_error"]
-    assert report["pool"] == db.EMPTY_POOL and not state.exists()
+    assert db.readonly_subagent_snapshot() is None and not state.exists()
     state.mkdir()
     with pytest.raises(FileNotFoundError):
         db.connect_db_readonly()
+    assert db.readonly_subagent_snapshot() is None
     assert not list(state.iterdir())
 
 
@@ -252,7 +252,7 @@ def test_readonly_snapshot_zero_mutation(state, live_wal):
             assert snapshot.execute("SELECT id FROM subagent_tasks").fetchone()["id"] == task["id"]
             with pytest.raises(sqlite3.OperationalError):
                 snapshot.execute("DELETE FROM subagent_tasks")
-        report = db.inspect_db_readonly()
+        report = db.readonly_subagent_snapshot()
         assert report["schema_ready"] and report["schema_version"] == 3 and report["journal_mode"] == "wal"
         assert before == _tree_metadata(state)
 
@@ -342,7 +342,7 @@ def test_snapshot_retries_transient_rollback_journal(tmp_path, monkeypatch):
     assert not journal.exists()
 
 
-def test_inspection_uses_supplied_snapshot(state):
+def test_inspection_uses_supplied_snapshot(state, monkeypatch):
     snapshot = sqlite3.connect(":memory:", factory=db.SnapshotConnection)
     snapshot.source_journal_mode = "delete"
     snapshot.execute("PRAGMA user_version=1")
@@ -351,7 +351,8 @@ def test_inspection_uses_supplied_snapshot(state):
         assert directory == state
         return snapshot
 
-    report = db.inspect_db_readonly(state, connect_fn=connect)
+    monkeypatch.setattr(db, "connect_db_readonly", connect)
+    report = db.readonly_subagent_snapshot(state)
     assert report["schema_version"] == 1 and report["journal_mode"] == "delete"
     assert not report["schema_ready"] and not state.exists()
     with pytest.raises(sqlite3.ProgrammingError):
@@ -362,10 +363,10 @@ def test_inspection_does_not_repair_missing_index(state):
     with closing(db.connect_db()) as conn:
         conn.execute("DROP INDEX idx_subagent_tasks_request_id")
     before = _tree_metadata(state)
-    assert not db.inspect_db_readonly()["schema_ready"]
+    assert not db.readonly_subagent_snapshot()["schema_ready"]
     assert _tree_metadata(state) == before
     db.init_db()
-    assert db.inspect_db_readonly()["schema_ready"]
+    assert db.readonly_subagent_snapshot()["schema_ready"]
 
 
 def test_busy_timeout_is_scoped():
@@ -411,7 +412,7 @@ def test_validate_before_enqueue(tmp_path, state, invalid):
     assert not state.exists()
 
 
-@pytest.mark.parametrize("field", ["cwd", "conv_id", "target_conv_id", "model", "workspace_key", "mount_dir"])
+@pytest.mark.parametrize("field", ["cwd", "conv_id", "model", "workspace_key", "mount_dir"])
 def test_enqueue_rejects_surrogates_before_creating_state(tmp_path, state, field):
     args = {"cwd": str(tmp_path), field: str(tmp_path / "bad\udcff")}
     with pytest.raises(ValueError, match="UTF-8"):
@@ -469,7 +470,7 @@ def test_darwin_task_and_pool_filters_match_aliases_before_limit(tmp_path, monke
         rows = db.list_subagent_tasks(limit=1, cwd=str(alias), status="pending", readonly=readonly)
         assert [row["id"] for row in rows] == [second]
         assert db.list_subagent_tasks(limit=0, cwd=str(alias), readonly=readonly) == []
-    assert [row["conv_id"] for row in db.list_pool_entries(str(alias))] == ["two", "one"]
+    assert [row["conv_id"] for row in list_pool_entries(str(alias))] == ["two", "one"]
 
 
 @pytest.mark.parametrize("key", ["", "   "])
@@ -607,7 +608,7 @@ def test_resolution_reset_and_cancel(tmp_path):
 
 def test_followup_waits_for_busy_conversation_even_across_workspaces(tmp_path):
     assert db.lease_pool_entry("c", "owner", str(tmp_path))
-    first = _enqueue(tmp_path / "a", mode="followup", target_conv_id="c")
+    first = _enqueue(tmp_path / "a", mode="followup", conv_id="c")
     _enqueue(tmp_path / "b", conv_id="c")
     assert db.claim_next_subagent_task() is None
     assert db.release_pool_entry("c", task_id="owner")
@@ -1097,8 +1098,6 @@ def test_parse_allowed_roots_checked_normalizes_list_and_environment(tmp_path):
 def test_empty_or_malformed_roots(tmp_path, commands, roots, unrestricted):
     invalid = roots not in ([], (), None, "")
     assert policy.parse_allowed_roots_checked(roots) == ([], not invalid)
-    assert policy._parse_allowed_roots(roots) == ([], invalid)
-    assert policy.parse_allowed_roots(roots) == []
     result = policy.evaluate_dual_allowlist(
         str(tmp_path),
         connected_folders=[str(tmp_path)],
@@ -1334,8 +1333,8 @@ def _legacy_database(tmp_path, version):
 def test_populated_legacy_schema_migrates_losslessly_to_v3(tmp_path, state, version):
     tid = _legacy_database(tmp_path, version)
     before = _tree_metadata(state)
-    report = db.inspect_db_readonly(state)
-    assert report["db_ok"] and not report["schema_ready"] and report["schema_version"] == version
+    report = db.readonly_subagent_snapshot(state)
+    assert report is not None and not report["schema_ready"] and report["schema_version"] == version
     assert report["pool"]["busy"] == report["pool"]["idle"] == report["pool"]["unhealthy"] == 1
     with closing(db.connect_db_readonly()) as snapshot:
         tasks = [
@@ -1368,7 +1367,7 @@ def test_populated_legacy_schema_migrates_losslessly_to_v3(tmp_path, state, vers
         )
     retry, dedup = db.enqueue_subagent_task("keep me", str(tmp_path), request_id="v2")
     assert dedup and retry["id"] == tid
-    assert db.inspect_db_readonly()["schema_ready"]
+    assert db.readonly_subagent_snapshot()["schema_ready"]
 
 
 def test_migration_rolls_back_if_verification_fails(tmp_path, monkeypatch):
@@ -1544,8 +1543,8 @@ def test_readonly_subagent_snapshot_non_mutating(tmp_path, state):
     assert snap["schema_ready"] and snap["schema_version"] == 3 and snap["journal_mode"] == "wal"
     assert snap["active_tasks"] == 1
     assert snap["tasks"]["dispatching"] == 1 and snap["tasks"]["done"] == 1
-    assert snap["pool"] == {"idle": 1, "available": 1, "reserved": 0, "busy": 1, "unhealthy": 1}
-    assert snap["pool_by_mount"][str(tmp_path)] == {"idle": 1, "available": 1, "reserved": 0, "busy": 1, "unhealthy": 0}
+    assert snap["pool"] == {"idle": 1, "busy": 1, "unhealthy": 1}
+    assert snap["pool_by_mount"][str(tmp_path)] == {"idle": 1, "busy": 1, "unhealthy": 0}
     assert _tree_metadata(state) == before
 
 
@@ -1557,9 +1556,7 @@ def test_readonly_snapshot_legacy_pool(state):
     before = _tree_metadata(state)
     snap = db.readonly_subagent_snapshot()
     assert not snap["schema_ready"]
-    assert snap["pool"] == snap["pool_by_mount"]["mount"] == {
-        "idle": 1, "available": 1, "reserved": 0, "busy": 0, "unhealthy": 0
-    }
+    assert snap["pool"] == snap["pool_by_mount"]["mount"] == {"idle": 1, "busy": 0, "unhealthy": 0}
     assert _tree_metadata(state) == before
 
 
@@ -1630,7 +1627,7 @@ def test_prune_stale_leases_preserves_busy_recent_and_queued_followups(tmp_path)
     assert db.lease_pool_entry("recent", "owner", str(tmp_path))
     assert db.release_pool_entry("recent", task_id="owner")
     assert db.prune_stale_pool_entries(max_age_seconds=3600) == 2
-    assert {row["conv_id"] for row in db.list_pool_entries()} == {"busy", "recent", "target"}
+    assert {row["conv_id"] for row in list_pool_entries()} == {"busy", "recent", "target"}
 
 
 def test_followup_claim_populates_conv_id_and_read_host_workspace_activity(tmp_path, monkeypatch):
@@ -1674,7 +1671,7 @@ def test_followup_claim_populates_conv_id_and_read_host_workspace_activity(tmp_p
     assert snap["degraded"] and snap["error"]
 
     # Followup claim sets conv_id immediately.
-    tid = _enqueue(tmp_path, mode="followup", target_conv_id="conv-follow")
+    tid = _enqueue(tmp_path, mode="followup", conv_id="conv-follow")
     claimed = db.claim_next_subagent_task()
     assert claimed["id"] == tid and claimed["conv_id"] == "conv-follow"
 
@@ -2055,9 +2052,8 @@ def test_readonly_task_queries_do_not_initialize_db_and_wal_skips_redundant_prag
     assert db.list_subagent_tasks() == []
     assert db.list_active_subagent_tasks() == []
     assert db.list_pending_subagent_cwds() == []
-    assert db.list_protected_conv_ids() == set()
     assert db.get_pool_entry("missing") is None
-    assert db.list_pool_entries() == db.list_approval_audit() == []
+    assert list_pool_entries() == db.list_approval_audit() == []
     assert db.prune_subagent_tasks() == {"deleted_tasks": 0, "deleted_audits": 0, "deleted_logs": 0}
     assert db.prune_stale_pool_entries() == 0
     assert not state.exists()
@@ -2278,22 +2274,11 @@ def test_legacy_reserved_pool_rows_normalized_in_migration_and_reconcile(tmp_pat
     assert db.get_pool_entry("live")["status"] == "busy"
     assert db.get_pool_entry("lost")["status"] == "unhealthy"
 
-    # Already-v3 DB with leftover reserved rows is also cleaned up by reconcile_pool_leases.
+    # Orphaned busy rows in a v3 DB are cleaned up by reconcile_pool_leases while live leases stay busy.
     assert db.lease_pool_entry("busy-orphan", "dead", str(tmp_path))
-    with closing(db.connect_db()) as conn:
-        now = db.utc_now_iso()
-        conn.executemany(
-            "INSERT INTO conv_pool (conv_id,mount_dir,status,task_id,updated_at) VALUES (?,?,'reserved',?,?)",
-            [
-                ("v3-res-null", str(tmp_path), None, now),
-                ("v3-res-dead", str(tmp_path), "dead", now),
-                ("v3-res-live", str(tmp_path), tid, now),
-            ],
-        )
-    assert db.reconcile_pool_leases({tid}) == 4
-    for cid in ("busy-orphan", "v3-res-null", "v3-res-dead", "v3-res-live"):
-        entry = db.get_pool_entry(cid)
-        assert entry["status"] == "idle" and entry["task_id"] is None
+    assert db.reconcile_pool_leases({tid}) == 1
+    entry = db.get_pool_entry("busy-orphan")
+    assert entry["status"] == "idle" and entry["task_id"] is None
     assert db.get_pool_entry("live") == {**db.get_pool_entry("live"), "status": "busy", "task_id": tid}
 
 

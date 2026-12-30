@@ -276,7 +276,6 @@ def health_payload(base):
             "connected_only": [base + "/a"],
             "allowed_only": [base + "/b"],
         },
-        "pool_by_mount": {base: {"slots": [{"cwd": base, "result_path": base + "/out.txt"}]}},
         "message": base,
         "prompt": GUEST + "/keep",
         "other": [GUEST, 1, True],
@@ -936,15 +935,13 @@ def guest_report(config_file, guest):
     return vm.vm_doctor(config_file, resolve_ip=lambda cfg: IP, run_cli=Mock(return_value=doctor_result(guest)))
 
 
-@pytest.mark.parametrize("read_only", [True, False])
-def test_doctor_healthy_translates_paths_and_preserves_raw_mounts(config_file, config, root, read_only):
+def test_doctor_healthy_translates_paths_and_preserves_raw_mounts(config_file, config, root):
     guest = {"ok": True, "ready": True, **health_payload(GUEST)}
     cli = Mock(return_value=doctor_result(guest))
     report = vm.vm_doctor(
-        env_map={vm.VM_CONFIG_ENV: str(config_file)}, read_only=read_only, resolve_ip=lambda cfg: IP, run_cli=cli
+        env_map={vm.VM_CONFIG_ENV: str(config_file)}, resolve_ip=lambda cfg: IP, run_cli=cli
     )
-    expected = ["doctor", "--role", "all"] + (["--read-only"] if read_only else []) + ["--json"]
-    cli.assert_called_once_with(config, expected, vm_ip=IP)
+    cli.assert_called_once_with(config, ["doctor", "--role", "all", "--read-only", "--json"], vm_ip=IP)
     assert report["ready"] and report["ok"] and not report["issues"]
     assert report["config_path"] == str(config_file) and report["vm"]["ip"] == IP
     assert report["mounts"] == [asdict(config.mounts[0])]

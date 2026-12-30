@@ -13,13 +13,6 @@ from gemini_subagent.mcp_common import _directory_fd, relative_to_parent
 
 from . import db
 
-_DONE_TRIM = db._DONE_TRIM
-MAX_RESULT_BYTES = db.MAX_RESULT_BYTES
-ResultSignature = db.ResultSignature
-ResultCheck = db.ResultCheck
-_done_start = db._done_start
-check_result_done = db.check_result_done
-check_result_done_stable = db.check_result_done_stable
 _GIT_META_MAX_BYTES = 4096
 _GIT_EXCLUDE_MAX_BYTES = 256 * 1024
 _GIT_EXCLUDE_ENTRY = ".gemini-task/"

@@ -28,7 +28,7 @@ while (( $# )); do
 done
 [[ "$DIR" == /* ]] || DIR="$PWD/${DIR#./}"
 while [[ "$DIR" == */ && "$DIR" != "/" ]]; do DIR=${DIR%/}; done
-case "$DIR/" in */../*|*/./*|*/[aA][gG][yY]-[bB][uU][sS]/*) die 'Unsafe installation directory' ;; esac
+case "$DIR/" in */../*|*/./*|*/[gG][eE][mM][iI][nN][iI]-[bB][uU][sS]/*) die 'Unsafe installation directory' ;; esac
 [[ -n "$DIR" && "$DIR" != "$HOME" && ! "$DIR" -ef "$HOME" ]] || die 'Unsafe installation directory'
 agents="$HOME/Library/LaunchAgents"
 configs=("$HOME/.gemini/config/mcp_config.json" "$HOME/.codex/config.toml" "$HOME/.claude.json" "$HOME/.cursor/mcp.json")

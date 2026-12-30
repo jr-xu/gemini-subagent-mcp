@@ -9,7 +9,6 @@ process-group cancellation and timeouts, and publishes `host_state.json`.
 from __future__ import annotations
 
 import errno
-import fcntl
 import logging
 import math
 import os
@@ -22,7 +21,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,7 +54,6 @@ DEFAULT_MAX_WORKERS = 2
 DEFAULT_MAX_WORKSPACE_PROBES_PER_TICK = 16
 DEFAULT_TASK_TIMEOUT = 120
 DEFAULT_QUEUE_TTL = 300
-DEFAULT_NOTIFY_MIN_SECONDS = 25.0
 DEFAULT_HEARTBEAT_INTERVAL = 20.0
 DEFAULT_PRUNE_INTERVAL = 86400.0
 DEFAULT_RETENTION_DAYS = 14
@@ -113,8 +111,6 @@ class WorkerConfig:
     task_timeout: int = DEFAULT_TASK_TIMEOUT
     queue_ttl: int = DEFAULT_QUEUE_TTL
     max_log_bytes: int = output.DEFAULT_MAX_LOG_BYTES
-    notify: bool = True
-    notify_min_seconds: float = DEFAULT_NOTIFY_MIN_SECONDS
     allow_host_commands: bool = True
     allowed_roots: list[str] = field(default_factory=list)
     skip_shell_probe: bool = False
@@ -137,8 +133,6 @@ class WorkerConfig:
             task_timeout=_env_int("GEMINI_BUS_TASK_TIMEOUT", DEFAULT_TASK_TIMEOUT, min_value=1),
             queue_ttl=_env_int("GEMINI_BUS_QUEUE_TTL", DEFAULT_QUEUE_TTL, min_value=1),
             max_log_bytes=_env_int("GEMINI_BUS_MAX_LOG_BYTES", output.DEFAULT_MAX_LOG_BYTES, min_value=1024),
-            notify=_env_bool("GEMINI_BUS_NOTIFY", default=True),
-            notify_min_seconds=_env_float("GEMINI_BUS_NOTIFY_MIN_SECONDS", DEFAULT_NOTIFY_MIN_SECONDS, min_value=0.0),
             allow_host_commands=_env_bool("GEMINI_BUS_ALLOW_HOST_COMMANDS", default=True),
             allowed_roots=env.parse_allowed_roots(os.environ.get("GEMINI_BUS_ALLOWED_ROOTS")),
             skip_shell_probe=_env_bool("GEMINI_BUS_SKIP_SHELL_PROBE", default=False),
@@ -146,29 +140,6 @@ class WorkerConfig:
             retention_days=_env_int("GEMINI_BUS_RETENTION_DAYS", DEFAULT_RETENTION_DAYS, min_value=0),
             retention_min=_env_int("GEMINI_BUS_RETENTION_MIN", DEFAULT_RETENTION_MIN, min_value=0),
         )
-
-
-def acquire_worker_lock(bus_dir: str | Path | None = None) -> IO[str]:
-    """Acquire an exclusive non-blocking flock on worker.lock or raise RuntimeError."""
-    lock_path = db.get_worker_lock_path(bus_dir)
-    try:
-        return acquire_exclusive_lock(lock_path, label="gemini-bus worker")
-    except RuntimeError as exc:
-        raise RuntimeError(f"Another gemini-bus worker already holds lock {lock_path}") from exc
-
-
-def release_worker_lock(fh: IO[str] | None) -> None:
-    """Release and close the single-instance worker lock file handle."""
-    if fh is None:
-        return
-    try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        pass
-    try:
-        fh.close()
-    except OSError:
-        pass
 
 
 def _leader_exited_no_reap(proc: subprocess.Popen[bytes]) -> bool:
@@ -279,31 +250,6 @@ def _process_group_survived(proc: subprocess.Popen[bytes]) -> bool:
         if time.monotonic() >= deadline:
             return True
         time.sleep(0.01)
-
-
-def send_notification(title: str, message: str) -> None:
-    """Send a macOS desktop notification via osascript; never raises."""
-    if sys.platform != "darwin":
-        return
-    try:
-        safe_title = title.replace("\r", " ").replace("\n", " ")[:180]
-        safe_msg = message.replace("\r", " ").replace("\n", " ")[:180]
-        subprocess.run(
-            [
-                "/usr/bin/osascript",
-                "-e", "on run argv",
-                "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
-                "-e", "end run",
-                "--", safe_msg, safe_title,
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except Exception as exc:
-        logger.debug("Desktop notification skipped/failed: %s", exc)
 
 
 class HostCommandWorker:
@@ -746,27 +692,6 @@ class HostCommandWorker:
             except OSError:
                 pass
 
-    def _maybe_notify(
-        self,
-        *,
-        task_id: str,
-        cwd: str,
-        status: str,
-        exit_code: int | None,
-        spawned: bool,
-        exec_elapsed: float,
-    ) -> None:
-        if (
-            spawned
-            and self.config.notify
-            and self.config.notify_min_seconds > 0
-            and exec_elapsed >= self.config.notify_min_seconds
-        ):
-            send_notification(
-                title=f"gemini-bus: {status}",
-                message=f"{task_id} ({Path(cwd).name}) exit={exit_code}",
-            )
-
     def _queue_pending_completion(self, task_id: str, fields: dict[str, Any], error: str) -> None:
         with self._lock:
             if task_id not in self._pending_completions and len(self._pending_completions) >= MAX_PENDING_COMPLETIONS:
@@ -894,7 +819,6 @@ class HostCommandWorker:
         effective_timeout: int, cancel_event: threading.Event,
     ) -> tuple[subprocess.Popen[bytes] | None, int | None, str | None]:
         """Validate a task and return its process or the prelaunch failure details."""
-        kind = task.get("kind") or ""
         expires_dt, expiry_err = db.effective_queue_expiry(
             task.get("created_at"),
             task.get("queue_expires_at"),
@@ -921,10 +845,7 @@ class HostCommandWorker:
             except (OSError, ValueError):
                 real_cwd = None
 
-        if kind != "shell":
-            exit_code = -4
-            note = "Rejected legacy non-shell task: gemini-bus removed non-shell execution."
-        elif not command.strip():
+        if not command.strip():
             exit_code = -4
             note = "Refusing task with missing or empty command."
         elif not self.config.allow_host_commands:
@@ -1088,7 +1009,6 @@ class HostCommandWorker:
         truncated = False
         evidence: dict[str, Any] | None = None
         writer: output.BoundedLogWriter | None = None
-        exec_elapsed = 0.0
         proc: subprocess.Popen[bytes] | None = None
         stop_reading: threading.Event | None = None
         reader: threading.Thread | None = None
@@ -1136,7 +1056,6 @@ class HostCommandWorker:
         finally:
             if proc is not None:
                 warning = self._finish_process(proc, task_id, ws_key, status, stop_reading, reader)
-                exec_elapsed = time.monotonic() - start_mono
                 if status == "cancelled" and proc.returncode is not None:
                     exit_code = proc.returncode
                 if warning:
@@ -1160,15 +1079,11 @@ class HostCommandWorker:
                 readable_lines = None
                 summary = summary or note or "Task failed before log initialization."
 
-            if self._persist_completion(
+            self._persist_completion(
                 task_id, status=status, exit_code=exit_code, summary=summary, output_lines=output_lines,
                 log_bytes=log_bytes, log_capped=log_capped, readable_lines=readable_lines,
                 truncated=truncated, evidence=evidence,
-            ):
-                self._maybe_notify(
-                    task_id=task_id, cwd=cwd, status=status, exit_code=exit_code,
-                    spawned=proc is not None, exec_elapsed=exec_elapsed,
-                )
+            )
 
     def _on_done(self, future: Future[None]) -> None:
         with self._lock:
@@ -1299,7 +1214,9 @@ class HostCommandWorker:
 
     def run_forever(self) -> None:
         """Acquire worker.lock, recover stale tasks, probe env, and poll until shutdown."""
-        self._worker_lock_fh = acquire_worker_lock(self.config.bus_dir)
+        self._worker_lock_fh = acquire_exclusive_lock(
+            db.get_worker_lock_path(self.config.bus_dir), label="gemini-bus worker"
+        )
         try:
             db.init_db(self.config.bus_dir)
             recovered: list[dict[str, Any]] = []
@@ -1337,9 +1254,6 @@ class HostCommandWorker:
                 )
 
             quarantined = db.refresh_quarantined_workspaces(self.config.bus_dir, return_active=True)
-            rejected = db.reject_legacy_tasks(bus_dir=self.config.bus_dir)
-            if rejected:
-                logger.warning("Rejected %d legacy pending non-shell task(s).", rejected)
 
             expired = db.expire_queued_tasks(
                 default_ttl_seconds=self.config.queue_ttl,
@@ -1356,7 +1270,7 @@ class HostCommandWorker:
             self._prune_if_needed()
 
             logger.info(
-                "Worker started (version=%s, bus_dir=%s, max_workers=%d, poll=%.2fs, timeout=%ds, queue_ttl=%ds, env_source=%s, env_degraded=%s, notify=%s, notify_min=%.1fs)",
+                "Worker started (version=%s, bus_dir=%s, max_workers=%d, poll=%.2fs, timeout=%ds, queue_ttl=%ds, env_source=%s, env_degraded=%s)",
                 __version__,
                 self.config.bus_dir,
                 self.config.max_workers,
@@ -1365,8 +1279,6 @@ class HostCommandWorker:
                 self.config.queue_ttl,
                 self._env_meta["env_source"],
                 self._env_meta["env_degraded"],
-                self.config.notify,
-                self.config.notify_min_seconds,
             )
 
             with ThreadPoolExecutor(
@@ -1394,8 +1306,10 @@ class HostCommandWorker:
 
             logger.info("Worker stopped cleanly.")
         finally:
-            release_worker_lock(self._worker_lock_fh)
-            self._worker_lock_fh = None
+            if self._worker_lock_fh is not None:
+                with suppress(OSError):
+                    self._worker_lock_fh.close()
+                self._worker_lock_fh = None
 
 
 def main() -> None:

@@ -360,6 +360,8 @@ def test_install_and_uninstall_sh_reject_unsafe_targets(tmp_path, script_env):
     for dest in (home, unmanaged, link, bus, link / "child"):
         run_script(script_env, "install.sh", "--role", "host", "--dir", dest, code=1)
         run_script(script_env, "uninstall.sh", "--dir", dest, "--all", code=1)
+    dry_bus = run_script(script_env, "uninstall.sh", "--dir", tmp_path / "GEMINI-BUS/sub", "--dry-run", code=1)
+    assert "Unsafe installation directory" in dry_bus.stderr
     run_script(script_env, source / "install.sh", "--role", "host", "--dir", source, code=1)
     assert snapshot(tmp_path) == before
 

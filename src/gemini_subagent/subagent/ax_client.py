@@ -25,7 +25,6 @@ HELPER_SOURCE_FILES: tuple[Path, ...] = (
     _NATIVE / "ax_helper.swift",
     _NATIVE / "ax_ui.swift",
 )
-_SOURCE = _NATIVE / "ax_helper.swift"
 HELPER_BINARY_NAME = "gemini-ax-helper"
 INSTALL_MARKER_NAME = ".gemini-subagent-install"
 _INVALID_TOOL_CHARS = frozenset("*?？[]")
@@ -216,12 +215,23 @@ def check_helper_binary_readonly(
     }
 
 
+def parse_ax_check_code(raw: Any) -> int | None:
+    """Strictly parse an ax_check code (None -> 0, int/numeric str -> int, rejecting bool/invalid)."""
+    if raw is None:
+        return 0
+    if type(raw) is int:
+        return raw
+    if type(raw) is str:
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+    return None
+
+
 def helper_binary_error(info: dict[str, Any], *, external: bool = False) -> str | None:
     """Return the first usability error. Unstamped external helpers may be scripts."""
-    if not info["exists"]:
-        return "helper_missing_or_not_executable"
-    executable = info["executable"] if "executable" in info else os.access(info["helper_bin"], os.X_OK)
-    if not executable:
+    if not info["exists"] or not info["executable"]:
         return "helper_missing_or_not_executable"
     if info["quarantined"]:
         return "helper_quarantined"

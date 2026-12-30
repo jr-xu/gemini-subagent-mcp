@@ -15,13 +15,9 @@ from pathlib import Path
 from typing import Literal, Mapping, Sequence
 
 from gemini_subagent.mcp_common import (
-    fold_path as fold_path,
     has_control_chars,
     parse_allowed_roots_env,
-    paths_overlap as paths_overlap,
     relative_to_parent,
-    same_workspace as same_workspace,
-    workspace_mutex_key as workspace_mutex_key,
 )
 
 DEFAULT_BASE_PATH: tuple[str, ...] = (
